@@ -9,18 +9,19 @@ This skill guides an AI coding agent through installing and maintaining **lark-i
 
 ## Non-Negotiable Safety Rules
 
-1. **Never modify `Contents/Info.plist`**: Modifying `Info.plist` breaks Apple Developer ID code signing and causes macOS TCC to revoke Screen Recording / Keychain access. `tools/asar_patch.py` never touches `Info.plist`.
-2. **Never bypass macOS TCC (`SystemPolicyAppBundles`)**: Writing inside `/Applications/Lark.app` requires macOS **App Management** permission. Remote sessions (`ssh`, background daemons without TCC grant) fail with `Operation not permitted` — this is expected OS security behavior.
+1. **Never modify `Contents/Info.plist`**: Modifying `Info.plist` breaks the outer Apple Developer ID code signature and causes macOS TCC to revoke Screen Recording / Keychain access. `tools/asar_patch.py` never touches `Info.plist`.
+2. **Always clear `com.apple.quarantine` before patching `lark-api.asar`**: `lark-api.asar` is a sealed resource inside `Lark Framework.framework/_CodeSignature/CodeResources`. While modifying it leaves the outer shallow signature (`codesign --verify /Applications/Lark.app`) valid, deep Gatekeeper verification fails. If `/Applications/Lark.app` still has `com.apple.quarantine` (e.g., downloaded via Chrome/Safari/Arc), macOS Gatekeeper blocks launch with **"“飞书”已损坏，无法打开"** / **"Lark is damaged and can't be opened"**. `tools/asar_patch.py` and `tools/install.py` automatically run `xattr -drs com.apple.quarantine` before modifying `lark-api.asar` and refuse to patch if quarantine remains.
+3. **Never bypass macOS TCC (`SystemPolicyAppBundles`)**: Writing inside `/Applications/Lark.app` requires macOS **App Management** permission. Remote sessions (`ssh`, background daemons without TCC grant) fail with `Operation not permitted` — this is expected OS security behavior.
    - Check authorized executables first with `tccutil list -s SystemPolicyAppBundles`.
    - If the current agent session lacks permission, either trigger an already-authorized LaunchAgent (`watch.py` automatically picks an authorized `python3` from `tccutil`) or ask the user to run the single install command once in their local GUI Terminal (which pops the native macOS consent dialog).
-3. **Respect the `640 KiB` preload size ceiling**: Lark Desktop's `ShellAPI` preload loader truncates `lark-api-injected.js` at `704 KiB` (`0xB0000` = `720,896` bytes), causing V8 `SyntaxError` and "Page error" ("提示页面异常").
+4. **Respect the `640 KiB` preload size ceiling**: Lark Desktop's `ShellAPI` preload loader truncates `lark-api-injected.js` at `704 KiB` (`0xB0000` = `720,896` bytes), causing V8 `SyntaxError` and "Page error" ("提示页面异常").
    - Always use `tools/catalog_builder.py` (keeps embedded base64 `<= 48 KiB` while writing full catalogs to `~/.lark-inline-emoji/live-data.json`) and `tools/asar_patch.py` (enforces `MAX_INJECTED_JS_BYTES = 655,360` bytes).
    - Never manually inline large sticker catalogs into `lark-api-injected.js`.
-4. **Keep personal & private data outside Git**: Store user favorites and catalog JSONs exclusively under `~/.lark-inline-emoji/` (`favorites.json`, `catalogs/*.json`). Never commit them into this repository.
-5. **Respect Feishu's two emoji systems**:
+5. **Keep personal & private data outside Git**: Store user favorites and catalog JSONs exclusively under `~/.lark-inline-emoji/` (`favorites.json`, `catalogs/*.json`). Never commit them into this repository.
+6. **Respect Feishu's two emoji systems**:
    - **Inline emojis (`tag=10`)**: numeric or short string keys (e.g. `DULLSTARE`, `7000000000000000001`). Insertable multiple times inline with text; supported in Favorites and `kind: "inline"` catalogs.
    - **Stickers**: `v2_` / `v3_` / `img_` image keys or image filenames. Only belong in `kind: "sticker-image"` catalogs (copied as PNG for `⌘V` paste); never add them as inline favorite keys.
-6. **Avoid TCC-protected clone paths**: Clone the repo into a clean working directory such as `~/.local/src/lark-inline-emoji` or `~/work/code/lark-inline-emoji`, NOT `~/Documents/`, `~/Desktop/`, or `~/Downloads/`.
+7. **Avoid TCC-protected clone paths**: Clone the repo into a clean working directory such as `~/.local/src/lark-inline-emoji` or `~/work/code/lark-inline-emoji`, NOT `~/Documents/`, `~/Desktop/`, or `~/Downloads/`.
 
 ---
 
@@ -84,6 +85,7 @@ Confirm all of:
 - `"patched": true`
 - `"oversized": false` and `"injectedJsBytes" <= 655360`
 - `"codesignValid": true`
+- `"quarantinePresent": false` and `"gatekeeperSafe": true`
 - `"missingPlugins": []`
 - If `~/.lark-emoji-kit` exists: `"coexistingPlugins": ["lark-emoji-kit"]`
 
@@ -131,6 +133,7 @@ rm -f ~/.local/bin/lark-reinject
 
 | Symptom | Likely Cause | Fix |
 |---|---|---|
+| macOS dialog `"“飞书”已损坏，无法打开"` / `"Lark is damaged and can't be opened"` (often citing Chrome/Safari download time) | `/Applications/Lark.app` carries `com.apple.quarantine`; modifying the sealed `lark-api.asar` inside `Lark Framework.framework` fails deep Gatekeeper verification | Run `xattr -dr com.apple.quarantine /Applications/Lark.app` in a local macOS terminal (prefix with `sudo` if owned by root; grant App Management TCC if `Operation not permitted`), then re-open Lark or update and run `lark-reinject` |
 | `Permission denied` / `Operation not permitted` writing `lark-api.asar` | macOS App Management TCC blocked remote/unauthorized process | Run `lark-reinject` or `python3 tools/install.py --reapply-all` in a local GUI Terminal granted **System Settings → Privacy & Security → App Management** |
 | Lark shows "提示页面异常" / "Page error" after patching | `lark-api-injected.js` exceeded Lark's `704 KiB` (`0xB0000`) preload ceiling | Update to `v0.2.0+` and re-run `lark-reinject` (bounds embedded payload to `<= 48 KiB` and enforces `640 KiB` max total size) |
 | Plugin disappears after Lark restart | Lark auto-updated and replaced `lark-api.asar` | Run `lark-reinject` (or enable watcher with `python3 tools/install.py --install-watcher`) |

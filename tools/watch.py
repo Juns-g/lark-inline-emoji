@@ -42,7 +42,11 @@ def missing_plugins(status, expected):
     missing = []
     if 'lark-emoji-kit' in expected and 'lark-emoji-kit' not in status.get('coexistingPlugins', []):
         missing.append('lark-emoji-kit')
-    if 'lark-inline-emoji' in expected and (not status.get('patched') or status.get('oversized')):
+    if 'lark-inline-emoji' in expected and (
+        not status.get('patched')
+        or status.get('oversized')
+        or (status.get('patched') and status.get('quarantinePresent'))
+    ):
         missing.append('lark-inline-emoji')
     return missing
 
@@ -134,13 +138,20 @@ def check_and_recover(app, kit_home, lek_home=None, notify=True, auto_reinject=T
         err_text = ((proc.stderr or '') + '\n' + (proc.stdout or '')).strip()
         result['error'] = err_text[-400:] if err_text else ('exit %d' % proc.returncode)
         result['tccBlocked'] = ('Operation not permitted' in err_text) or ('Permission denied' in err_text)
+        result['quarantineBlocked'] = 'com.apple.quarantine' in err_text
 
-    # Notify at most once per Lark build key when recovery needs user terminal (TCC)
+    # Notify at most once per Lark build key when recovery needs user terminal (TCC / quarantine)
     if notify and state.get('lastNotifiedKey') != app_key:
-        send_macos_notification(
-            '飞书已更新，需恢复插件',
-            '飞书 %s 缺少 %s，请在终端执行：lark-reinject' % (status['version'], ' + '.join(missing)),
-        )
+        if result.get('quarantineBlocked'):
+            send_macos_notification(
+                '飞书带有系统隔离属性，需终端恢复',
+                '飞书 %s 含 com.apple.quarantine，请在终端执行：lark-reinject' % status['version'],
+            )
+        else:
+            send_macos_notification(
+                '飞书已更新，需恢复插件',
+                '飞书 %s 缺少 %s，请在终端执行：lark-reinject' % (status['version'], ' + '.join(missing)),
+            )
         state['lastNotifiedKey'] = app_key
         result['notified'] = True
     else:

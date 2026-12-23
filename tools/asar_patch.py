@@ -12,13 +12,16 @@ Key design guarantees:
 - Zero external dependencies: Python 3 stdlib only.
 """
 import argparse
+import ctypes
 import hashlib
 import json
 import os
 import plistlib
 import shutil
+import stat
 import struct
 import subprocess
+import sys
 import time
 
 BLOCK = 4 * 1024 * 1024
@@ -31,6 +34,9 @@ MARKER_END = b'/* LARK_INLINE_EMOJI_END */\n'
 OTHER_MARKERS = {
     'lark-emoji-kit': b'/* LARK_EMOJI_KIT_START */',
 }
+QUARANTINE_XATTR = 'com.apple.quarantine'
+_XATTR_NOFOLLOW = 0x0001
+_DARWIN_LIBC = None
 # Hard guardrail: Lark Desktop's ShellAPI preload loader truncates / overruns
 # lark-api-injected.js at 704 KiB (0xB0000 = 720,896 bytes) on macOS arm64,
 # causing V8 compile failure ("Page error"). Keep a 64 KiB safety margin.
@@ -191,6 +197,222 @@ def build_injection(feature_js_path, data_js_path=None, strip_embedded_data=Fals
     return MARKER_START + b'\n' + wrapped.encode('utf-8') + MARKER_END
 
 
+def _get_darwin_libc():
+    global _DARWIN_LIBC
+    if _DARWIN_LIBC is None and sys.platform == 'darwin':
+        try:
+            libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+            libc.getxattr.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_uint32,
+                ctypes.c_int,
+            ]
+            libc.getxattr.restype = ctypes.c_ssize_t
+            _DARWIN_LIBC = libc
+        except Exception:
+            _DARWIN_LIBC = False
+    return _DARWIN_LIBC if _DARWIN_LIBC else None
+
+
+def has_xattr(path, attr=QUARANTINE_XATTR):
+    if sys.platform != 'darwin' or not os.path.lexists(path):
+        return False
+    libc = _get_darwin_libc()
+    if libc is not None:
+        try:
+            res = libc.getxattr(
+                os.fsencode(path),
+                attr.encode('utf-8'),
+                None,
+                0,
+                0,
+                _XATTR_NOFOLLOW,
+            )
+            return res >= 0
+        except Exception:
+            pass
+    try:
+        res = subprocess.run(['xattr', '-ps', attr, path], capture_output=True, text=True, timeout=5)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _run_xattr_delete(args):
+    return subprocess.run(['xattr'] + list(args), capture_output=True, text=True, timeout=60)
+
+
+def gatekeeper_check_paths(app, version=None):
+    """Return Gatekeeper-checked bundle/executable/framework paths inside Lark.app.
+
+    Note: Lark's own auto-updater sometimes leaves harmless `com.apple.quarantine`
+    tags (`;飞书;`) on symlinks (e.g. `Versions/Current`) or notification `.wav`
+    assets while leaving the app bundle, main binary, framework binary, and helpers
+    unquarantined. Checking the actual Gatekeeper targets avoids false positives
+    while reliably catching browser-downloaded (Chrome/Safari/Arc) bundles.
+    """
+    app = os.path.normpath(app)
+    if version is None:
+        try:
+            version, _ = find_webcontent(app)
+        except SystemExit:
+            version = None
+
+    fw = os.path.join(app, 'Contents/Frameworks/Lark Framework.framework')
+    candidates = [
+        app,
+        os.path.join(app, 'Contents/Info.plist'),
+        fw,
+    ]
+    macos_dir = os.path.join(app, 'Contents/MacOS')
+    if os.path.isdir(macos_dir):
+        for name in sorted(os.listdir(macos_dir)):
+            candidates.append(os.path.join(macos_dir, name))
+
+    helper_parents = [os.path.join(app, 'Contents/Frameworks')]
+    if version:
+        ver_dir = os.path.join(fw, 'Versions', version)
+        candidates.extend([
+            ver_dir,
+            os.path.join(ver_dir, 'Lark Framework'),
+            os.path.join(ver_dir, 'Resources/webcontent/lark-api.asar'),
+        ])
+        helper_parents.append(os.path.join(ver_dir, 'Helpers'))
+
+    for parent in helper_parents:
+        if not os.path.isdir(parent):
+            continue
+        for name in sorted(os.listdir(parent)):
+            if not name.endswith('.app'):
+                continue
+            sub_app = os.path.join(parent, name)
+            candidates.append(sub_app)
+            sub_macos = os.path.join(sub_app, 'Contents/MacOS')
+            if os.path.isdir(sub_macos):
+                for exe in sorted(os.listdir(sub_macos)):
+                    candidates.append(os.path.join(sub_macos, exe))
+
+    out = []
+    seen = set()
+    for p in candidates:
+        if p in seen or not os.path.lexists(p):
+            continue
+        seen.add(p)
+        out.append(p)
+    return out
+
+
+def find_quarantined_paths(app, version=None):
+    norm_app = os.path.normpath(app)
+    hits = []
+    for p in gatekeeper_check_paths(norm_app, version=version):
+        if has_xattr(p, QUARANTINE_XATTR):
+            hits.append('.' if p == norm_app else os.path.relpath(p, norm_app))
+    return hits
+
+
+def clear_quarantine(app, version=None, dry_run=False):
+    before = find_quarantined_paths(app, version=version)
+    if not before:
+        return {'presentBefore': [], 'cleared': False, 'remaining': [], 'error': ''}
+    if dry_run:
+        return {'presentBefore': before, 'cleared': False, 'remaining': before, 'error': ''}
+
+    err = ''
+    try:
+        res = _run_xattr_delete(['-drs', QUARANTINE_XATTR, app])
+        if res.returncode != 0:
+            err = ((res.stderr or '') + '\n' + (res.stdout or '')).strip()
+    except Exception as e:
+        err = str(e)
+
+    after = find_quarantined_paths(app, version=version)
+    if after:
+        # Fallback: try clearing remaining Gatekeeper-critical paths individually
+        # in case `-drs` aborted on an unrelated read-only asset.
+        for rel in list(after):
+            target = app if rel == '.' else os.path.join(app, rel)
+            try:
+                r2 = _run_xattr_delete(['-ds', QUARANTINE_XATTR, target])
+                if r2.returncode != 0 and not err:
+                    err = ((r2.stderr or '') + '\n' + (r2.stdout or '')).strip()
+            except Exception as e:
+                if not err:
+                    err = str(e)
+        after = find_quarantined_paths(app, version=version)
+
+    return {
+        'presentBefore': before,
+        'cleared': len(after) == 0,
+        'remaining': after,
+        'error': '' if len(after) == 0 else err,
+    }
+
+
+def ensure_unquarantined(app, version=None, dry_run=False):
+    qres = clear_quarantine(app, version=version, dry_run=dry_run)
+    if not dry_run and qres['remaining']:
+        sample = ', '.join(qres['remaining'][:5])
+        if len(qres['remaining']) > 5:
+            sample += ', ... (%d total)' % len(qres['remaining'])
+        extra = ('\nxattr error: ' + qres['error']) if qres['error'] else ''
+        tcc_hint = ''
+        if ('Operation not permitted' in qres['error']) or ('Permission denied' in qres['error']):
+            tcc_hint = (
+                '\nOn macOS, grant your terminal App Management permission in:\n'
+                '  System Settings -> Privacy & Security -> App Management\n'
+                'and run the command in your local terminal (prefix with sudo if Lark.app is owned by root).'
+            )
+        raise SystemExit(
+            'Refusing to patch lark-api.asar while macOS %s is still set on %s (%s).%s\n'
+            'Because lark-api.asar is a sealed resource inside Lark Framework.framework, modifying it\n'
+            'while quarantined causes macOS Gatekeeper to block launch with "飞书已损坏，无法打开"\n'
+            '("Lark is damaged and can\'t be opened").\n'
+            'Clear quarantine first, then re-run:\n'
+            '  xattr -dr com.apple.quarantine %s%s'
+            % (QUARANTINE_XATTR, app, sample, extra, app, tcc_hint)
+        )
+    return qres
+
+
+def _atomic_write_file(target_path, data):
+    orig_mode = None
+    try:
+        orig_mode = stat.S_IMODE(os.stat(target_path).st_mode)
+    except OSError:
+        pass
+    tmp = target_path + '.lie.tmp'
+    try:
+        with open(tmp, 'wb') as f:
+            f.write(data)
+        if orig_mode is not None:
+            try:
+                os.chmod(tmp, orig_mode)
+            except OSError:
+                pass
+        os.replace(tmp, target_path)
+    except PermissionError as e:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        raise SystemExit(
+            'Permission denied writing %s (%s).\n'
+            'On macOS, grant your terminal App Management permission in:\n'
+            '  System Settings -> Privacy & Security -> App Management\n'
+            'and run the command directly in your local terminal (not over SSH).' % (target_path, e)
+        )
+    if has_xattr(target_path, QUARANTINE_XATTR):
+        try:
+            _run_xattr_delete(['-ds', QUARANTINE_XATTR, target_path])
+        except Exception:
+            pass
+
+
 def codesign_ok(app):
     try:
         res = subprocess.run(['codesign', '--verify', app], capture_output=True, text=True, timeout=15)
@@ -207,6 +429,8 @@ def inspect_status(app, kit_home=KIT_HOME):
     content = files.get(('lark-api-injected.js',), b'')
     coexisting = [name for name, m in OTHER_MARKERS.items() if m in content]
     bdir = os.path.join(kit_home, 'backup', app_key)
+    qpaths = find_quarantined_paths(app, version=version)
+    cs_valid = codesign_ok(app)
     return {
         'app': app,
         'version': version,
@@ -219,7 +443,10 @@ def inspect_status(app, kit_home=KIT_HOME):
         'patched': MARKER_START in content,
         'coexistingPlugins': coexisting,
         'backupExists': os.path.isfile(os.path.join(bdir, 'lark-api.asar')),
-        'codesignValid': codesign_ok(app),
+        'codesignValid': cs_valid,
+        'quarantinePresent': bool(qpaths),
+        'quarantinePaths': qpaths,
+        'gatekeeperSafe': (not qpaths) and (cs_valid is not False),
     }
 
 
@@ -267,24 +494,12 @@ def patch_asar(app, feature_js_path, data_js_path=None, kit_home=KIT_HOME, dry_r
     new_files[('lark-api-injected.js',)] = combined_js
     out, new_hash = build_asar(header, entries, new_files)
 
+    # Clear macOS com.apple.quarantine BEFORE modifying the sealed lark-api.asar;
+    # refuse to patch if quarantine remains so Gatekeeper will never flag Lark as damaged.
+    qres = ensure_unquarantined(app, version=version, dry_run=dry_run)
+
     if not dry_run:
-        tmp = asar_path + '.lie.tmp'
-        try:
-            with open(tmp, 'wb') as f:
-                f.write(out)
-            os.replace(tmp, asar_path)
-        except PermissionError as e:
-            if os.path.exists(tmp):
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-            raise SystemExit(
-                'Permission denied writing %s (%s).\n'
-                'On macOS, grant your terminal App Management permission in:\n'
-                '  System Settings -> Privacy & Security -> App Management\n'
-                'and run the command directly in your local terminal (not over SSH).' % (asar_path, e)
-            )
+        _atomic_write_file(asar_path, out)
 
     return {
         'version': version,
@@ -297,6 +512,9 @@ def patch_asar(app, feature_js_path, data_js_path=None, kit_home=KIT_HOME, dry_r
         'headerHash': new_hash,
         'coexistingPlugins': coexisting,
         'infoPlistTouched': False,
+        'quarantinePresentBefore': qres['presentBefore'],
+        'quarantineCleared': qres['cleared'],
+        'quarantineRemaining': qres['remaining'],
         'dryRun': dry_run,
     }
 
@@ -304,25 +522,58 @@ def patch_asar(app, feature_js_path, data_js_path=None, kit_home=KIT_HOME, dry_r
 def unpatch_asar(app, kit_home=KIT_HOME, dry_run=False):
     version, wc = find_webcontent(app)
     asar_path = os.path.join(wc, 'lark-api.asar')
+    app_key, _, _ = app_identity(app, version)
+    bdir = os.path.join(kit_home, 'backup', app_key)
+    backup_asar = os.path.join(bdir, 'lark-api.asar')
     header, entries, files = read_asar(asar_path)
     current = files.get(('lark-api-injected.js',), b'')
     if MARKER_START not in current:
-        return {'version': version, 'asar': asar_path, 'removed': False, 'coexistingPlugins': [n for n, m in OTHER_MARKERS.items() if m in current]}
+        return {
+            'version': version,
+            'asar': asar_path,
+            'removed': False,
+            'restoredFromBackup': False,
+            'coexistingPlugins': [n for n, m in OTHER_MARKERS.items() if m in current],
+        }
 
     cleaned = strip_own_marker(current)
     coexisting = [name for name, m in OTHER_MARKERS.items() if m in cleaned]
-    new_files = dict(files)
-    new_files[('lark-api-injected.js',)] = cleaned
-    out, new_hash = build_asar(header, entries, new_files)
+
+    # When no other plugin coexists, prefer byte-for-byte pristine backup restoration
+    # so Lark Framework.framework's sealed CodeResources hash is 100% restored too.
+    restored_from_backup = False
+    out = None
+    new_hash = ''
+    if not coexisting and os.path.isfile(backup_asar):
+        meta_sha = ''
+        meta_path = os.path.join(bdir, 'meta.json')
+        if os.path.isfile(meta_path):
+            try:
+                with open(meta_path, 'r', encoding='utf-8') as f:
+                    meta_sha = str(json.load(f).get('backupAsarSha256') or '')
+            except Exception:
+                meta_sha = ''
+        if not meta_sha or sha256_file(backup_asar) == meta_sha:
+            with open(backup_asar, 'rb') as f:
+                out = f.read()
+            bh, _, _ = read_asar(backup_asar)
+            new_hash = hashlib.sha256(
+                json.dumps(bh, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+            ).hexdigest()
+            restored_from_backup = True
+
+    if out is None:
+        new_files = dict(files)
+        new_files[('lark-api-injected.js',)] = cleaned
+        out, new_hash = build_asar(header, entries, new_files)
+
     if not dry_run:
-        tmp = asar_path + '.lie.tmp'
-        with open(tmp, 'wb') as f:
-            f.write(out)
-        os.replace(tmp, asar_path)
+        _atomic_write_file(asar_path, out)
     return {
         'version': version,
         'asar': asar_path,
         'removed': True,
+        'restoredFromBackup': restored_from_backup,
         'size': len(out),
         'headerHash': new_hash,
         'coexistingPlugins': coexisting,
@@ -335,12 +586,15 @@ def main():
     ap.add_argument('--feature', default=os.path.join(REPO_ROOT, 'src', 'inline-emoji.js'))
     ap.add_argument('--data', default=None)
     ap.add_argument('--status', action='store_true')
+    ap.add_argument('--clear-quarantine', action='store_true')
     ap.add_argument('--uninstall', action='store_true')
     ap.add_argument('--dry-run', action='store_true')
     args = ap.parse_args()
 
     if args.status:
         print(json.dumps(inspect_status(args.app), ensure_ascii=False, indent=2))
+    elif args.clear_quarantine:
+        print(json.dumps(clear_quarantine(args.app, dry_run=args.dry_run), ensure_ascii=False, indent=2))
     elif args.uninstall:
         print(json.dumps(unpatch_asar(args.app, dry_run=args.dry_run), ensure_ascii=False, indent=2))
     else:

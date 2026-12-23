@@ -2,9 +2,11 @@ import json
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
@@ -319,3 +321,129 @@ class WatcherAndCliTests(unittest.TestCase):
             ['lark-emoji-kit', 'lark-inline-emoji'],
         )
         self.assertEqual(missing, ['lark-inline-emoji'])
+
+    def test_watcher_flags_patched_quarantined_app_for_repair(self):
+        import watch
+        missing = watch.missing_plugins(
+            {'patched': True, 'oversized': False, 'quarantinePresent': True, 'coexistingPlugins': []},
+            ['lark-inline-emoji'],
+        )
+        self.assertEqual(missing, ['lark-inline-emoji'])
+
+    def test_patch_clears_quarantine_before_modifying_asar(self):
+        app, asar_path = make_fake_lark_app(self.tmp, b'console.log("clean");\n')
+        quarantined = {app, os.path.join(app, 'Contents/MacOS/Feishu')}
+        events = []
+
+        def fake_has_xattr(path, attr=asar_patch.QUARANTINE_XATTR):
+            return path in quarantined
+
+        def fake_xattr_del(args):
+            events.append(('xattr', list(args)))
+            if args[0] == '-drs':
+                quarantined.clear()
+            return subprocess.CompletedProcess(['xattr'] + list(args), 0, '', '')
+
+        real_atomic_write = asar_patch._atomic_write_file
+
+        def spy_atomic_write(path, data):
+            events.append(('write', os.path.basename(path)))
+            self.assertEqual(quarantined, set(), 'quarantine must be cleared BEFORE writing asar')
+            return real_atomic_write(path, data)
+
+        with mock.patch.object(asar_patch, 'has_xattr', side_effect=fake_has_xattr), \
+             mock.patch.object(asar_patch, '_run_xattr_delete', side_effect=fake_xattr_del), \
+             mock.patch.object(asar_patch, '_atomic_write_file', side_effect=spy_atomic_write):
+            res = asar_patch.patch_asar(app, self.feature_js, kit_home=self.kit_home)
+
+        self.assertTrue(res['quarantineCleared'])
+        self.assertEqual(res['quarantineRemaining'], [])
+        self.assertIn('.', res['quarantinePresentBefore'])
+        self.assertEqual(events[0][0], 'xattr')
+        self.assertEqual(events[0][1][:2], ['-drs', asar_patch.QUARANTINE_XATTR])
+        self.assertEqual(events[1], ('write', 'lark-api.asar'))
+
+    def test_patch_refuses_to_modify_asar_if_quarantine_cannot_be_cleared(self):
+        app, asar_path = make_fake_lark_app(self.tmp, b'console.log("clean");\n')
+        with open(asar_path, 'rb') as f:
+            before_bytes = f.read()
+
+        def fake_has_xattr(path, attr=asar_patch.QUARANTINE_XATTR):
+            return path == app
+
+        def fake_xattr_fail(args):
+            return subprocess.CompletedProcess(['xattr'] + list(args), 1, '', 'Operation not permitted')
+
+        with mock.patch.object(asar_patch, 'has_xattr', side_effect=fake_has_xattr), \
+             mock.patch.object(asar_patch, '_run_xattr_delete', side_effect=fake_xattr_fail):
+            with self.assertRaises(SystemExit) as ctx:
+                asar_patch.patch_asar(app, self.feature_js, kit_home=self.kit_home)
+
+        msg = str(ctx.exception)
+        self.assertIn('com.apple.quarantine', msg)
+        self.assertIn('xattr -dr com.apple.quarantine', msg)
+        # Critical invariant: lark-api.asar MUST remain untouched when quarantine cannot be cleared
+        with open(asar_path, 'rb') as f:
+            self.assertEqual(f.read(), before_bytes)
+
+    def test_patch_succeeds_if_xattr_drs_exits_nonzero_on_unrelated_file_but_clears_key_paths(self):
+        app, _ = make_fake_lark_app(self.tmp, b'console.log("clean");\n')
+        quarantined = {app}
+
+        def fake_has_xattr(path, attr=asar_patch.QUARANTINE_XATTR):
+            return path in quarantined
+
+        def fake_xattr_partial(args):
+            quarantined.clear()
+            return subprocess.CompletedProcess(['xattr'] + list(args), 1, '', 'Permission denied on unrelated ro file')
+
+        with mock.patch.object(asar_patch, 'has_xattr', side_effect=fake_has_xattr), \
+             mock.patch.object(asar_patch, '_run_xattr_delete', side_effect=fake_xattr_partial):
+            res = asar_patch.patch_asar(app, self.feature_js, kit_home=self.kit_home)
+
+        self.assertTrue(res['quarantineCleared'])
+        self.assertEqual(res['quarantineRemaining'], [])
+
+    def test_unpatch_restores_byte_for_byte_pristine_backup_when_no_coexisting_plugins(self):
+        app, asar_path = make_fake_lark_app(self.tmp, b'console.log("clean");\n')
+        with open(asar_path, 'rb') as f:
+            orig_bytes = f.read()
+
+        asar_patch.patch_asar(app, self.feature_js, kit_home=self.kit_home)
+        un = asar_patch.unpatch_asar(app, kit_home=self.kit_home)
+        self.assertTrue(un['removed'])
+        self.assertTrue(un['restoredFromBackup'])
+        with open(asar_path, 'rb') as f:
+            self.assertEqual(f.read(), orig_bytes)
+
+    def test_status_reports_quarantine_and_gatekeeper_safety(self):
+        app, _ = make_fake_lark_app(self.tmp, b'console.log("clean");\n')
+        with mock.patch.object(asar_patch, 'has_xattr', side_effect=lambda p, attr=asar_patch.QUARANTINE_XATTR: p == app), \
+             mock.patch.object(asar_patch, 'codesign_ok', return_value=True):
+            st = asar_patch.inspect_status(app, kit_home=self.kit_home)
+        self.assertTrue(st['quarantinePresent'])
+        self.assertEqual(st['quarantinePaths'], ['.'])
+        self.assertFalse(st['gatekeeperSafe'])
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS xattr integration test')
+    def test_real_macos_xattr_quarantine_detection_and_clear(self):
+        app, asar_path = make_fake_lark_app(self.tmp, b'console.log("clean");\n')
+        dangling = os.path.join(app, 'Contents/dangling-link')
+        os.symlink('/nonexistent/target', dangling)
+        exe = os.path.join(app, 'Contents/MacOS/Feishu')
+        qval = '0081;69e9f93c;Chrome;11111111-1111-1111-1111-111111111111'
+        subprocess.run(['xattr', '-w', asar_patch.QUARANTINE_XATTR, qval, app], check=True)
+        subprocess.run(['xattr', '-w', asar_patch.QUARANTINE_XATTR, qval, exe], check=True)
+        subprocess.run(['xattr', '-ws', asar_patch.QUARANTINE_XATTR, qval, dangling], check=True)
+
+        st_before = asar_patch.inspect_status(app, kit_home=self.kit_home)
+        self.assertTrue(st_before['quarantinePresent'])
+        self.assertIn('.', st_before['quarantinePaths'])
+        self.assertIn('Contents/MacOS/Feishu', st_before['quarantinePaths'])
+        self.assertFalse(st_before['gatekeeperSafe'])
+
+        res = asar_patch.patch_asar(app, self.feature_js, kit_home=self.kit_home)
+        self.assertTrue(res['quarantineCleared'])
+        self.assertEqual(res['quarantineRemaining'], [])
+        self.assertEqual(asar_patch.find_quarantined_paths(app), [])
+        self.assertTrue(os.path.isfile(asar_path))

@@ -19,6 +19,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)
@@ -34,7 +35,19 @@ def restart_lark(app):
     subprocess.run(['osascript', '-e', 'tell application id "com.electron.lark" to quit'], capture_output=True)
     subprocess.run(['pkill', '-x', 'Feishu'], capture_output=True)
     subprocess.run(['pkill', '-x', 'Lark'], capture_output=True)
-    subprocess.run(['open', '-a', app], check=False)
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        r1 = subprocess.run(['pgrep', '-x', 'Feishu'], capture_output=True)
+        r2 = subprocess.run(['pgrep', '-x', 'Lark'], capture_output=True)
+        if r1.returncode != 0 and r2.returncode != 0:
+            break
+        time.sleep(0.2)
+    res = subprocess.run(['open', '-a', app], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        err = ((res.stderr or '') + '\n' + (res.stdout or '')).strip()
+        print('WARNING: Failed to launch %s (exit %d): %s' % (app, res.returncode, err or 'unknown error'))
+        print('If macOS Gatekeeper reports Lark as damaged, clear quarantine and retry:')
+        print('  xattr -dr com.apple.quarantine %s' % app)
 
 
 def _copy_if_distinct(src, dst):
@@ -184,6 +197,16 @@ def main():
         )
     )
 
+    # Clear macOS com.apple.quarantine BEFORE either plugin modifies lark-api.asar,
+    # otherwise Gatekeeper will reject the modified sealed resource as "damaged".
+    if not args.dry_run:
+        qres = asar_patch.ensure_unquarantined(args.app, dry_run=False)
+        if qres['cleared']:
+            print(
+                'Cleared macOS com.apple.quarantine on %s (%d path(s)) to prevent Gatekeeper "damaged app" error.'
+                % (args.app, len(qres['presentBefore']))
+            )
+
     # Optionally re-apply lark-emoji-kit FIRST so both plugins coexist cleanly
     if args.reapply_all and not args.dry_run:
         lek_patch = os.path.expanduser('~/.lark-emoji-kit/app/tools/patch.py')
@@ -209,6 +232,8 @@ def main():
         install_cli_wrapper(kit_home)
         valid = asar_patch.codesign_ok(args.app)
         print('codesign --verify:', 'OK' if valid else ('UNKNOWN' if valid is None else 'FAILED'))
+        remaining_q = asar_patch.find_quarantined_paths(args.app)
+        print('quarantine check:', 'CLEAN' if not remaining_q else ('PRESENT (%s)' % ', '.join(remaining_q[:5])))
         if not args.no_restart:
             restart_lark(args.app)
 

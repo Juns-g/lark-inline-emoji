@@ -4,7 +4,7 @@
 > Personal **inline emoji (`tag=10`) favorites** & **local material library** plugin for **Lark / Feishu Desktop (macOS)**.
 
 - **零外部依赖**：纯 Python 3 标准库安装/补丁器 + 原生 ES2019 注入脚本。
-- **不破坏签名与权限**：仅增量修补 `lark-api.asar`，绝不修改 `Info.plist`，保持 Apple 签名与 macOS 截屏/钥匙串 TCC 权限有效。
+- **保护外层签名与权限 + 防 Gatekeeper 误报损坏**：仅增量修补 `lark-api.asar`，绝不修改 `Info.plist`，保持外层签名与 macOS 截屏/钥匙串 TCC 权限有效；注入前自动检测并清理浏览器下载残留的 `com.apple.quarantine` 隔离属性，若无法清理则拒绝修改，避免触发「飞书已损坏，无法打开」。
 - **插件友好共存**：独立 Marker 隔离，自动保留并支持一键联动重注 [`lark-emoji-kit`](https://github.com/search?q=lark-emoji-kit)。
 - **防更新失效 + 防超限崩溃**：内置 `lark-reinject` 命令、macOS `LaunchAgent` 更新自愈守护，以及针对 Lark `704 KiB` 预加载上限的 `640 KiB` 硬护栏。
 
@@ -56,12 +56,13 @@ cp ~/.agents/skills/lark-inline-emoji/SKILL.md ~/.claude/skills/lark-inline-emoj
 
 AI 会自动按 [`SKILL.md`](SKILL.md) 执行并在完成后用真实日志验收。
 
-### 给 AI Agent 的 4 条核心红线（摘要）
+### 给 AI Agent 的 5 条核心红线（摘要）
 
-1. **绝不改 `Contents/Info.plist`**：改了会导致 `codesign` 失效、截屏与钥匙串权限异常。
-2. **不绕过 macOS TCC**：远程 SSH / 无「App 管理」权限的进程写 `/Applications/Lark.app` 会被系统拦截（`Operation not permitted`），需由本机已授权终端或已授权 Python 的 LaunchAgent 执行。
-3. **严守 `640 KiB` 预加载体积上限**：Lark 桌面端 `ShellAPI` 加载 `lark-api-injected.js` 存在 `704 KiB`（`0xB0000`）缓冲上限，超限会截断并触发「提示页面异常」。本工具自动将内嵌 gzip 控制在 `≤ 48 KiB`，全量词库经 `~/.lark-inline-emoji/live-data.json` 热加载。
-4. **必须做双验收**：`install.py --status`（`patched: true`, `oversized: false`, `codesignValid: true`）+ 飞书 `apollo_YYYY.MMDD.log` 中 `lark-api-injected.js` 全部 `RunScriptend, result=1` 且 0 条 `SyntaxError`。
+1. **绝不改 `Contents/Info.plist`**：改了会导致外层 `codesign` 失效、截屏与钥匙串权限异常。
+2. **注入前必须清理 `com.apple.quarantine`**：`lark-api.asar` 是 `Lark Framework.framework` 内的封签资源；若 `/Applications/Lark.app` 仍带有浏览器下载产生的 `com.apple.quarantine` 属性，修改 `lark-api.asar` 后 macOS Gatekeeper 会弹窗报「飞书已损坏，无法打开」。本工具会在写盘前自动执行 `xattr -drs com.apple.quarantine`，若清理失败则中止注入，绝不写坏飞书。
+3. **不绕过 macOS TCC**：远程 SSH / 无「App 管理」权限的进程写 `/Applications/Lark.app` 会被系统拦截（`Operation not permitted`），需由本机已授权终端或已授权 Python 的 LaunchAgent 执行。
+4. **严守 `640 KiB` 预加载体积上限**：Lark 桌面端 `ShellAPI` 加载 `lark-api-injected.js` 存在 `704 KiB`（`0xB0000`）缓冲上限，超限会截断并触发「提示页面异常」。本工具自动将内嵌 gzip 控制在 `≤ 48 KiB`，全量词库经 `~/.lark-inline-emoji/live-data.json` 热加载。
+5. **必须做双验收**：`install.py --status`（`patched: true`, `oversized: false`, `codesignValid: true`, `quarantinePresent: false`, `gatekeeperSafe: true`）+ 飞书 `apollo_YYYY.MMDD.log` 中 `lark-api-injected.js` 全部 `RunScriptend, result=1` 且 0 条 `SyntaxError`。
 
 ---
 
@@ -191,7 +192,7 @@ lark-reinject --status
 python3 tools/install.py --status
 ```
 
-健康状态应满足：`"patched": true`、`"oversized": false`（`injectedJsBytes <= 655360`）、`"codesignValid": true`、`"missingPlugins": []`。
+健康状态应满足：`"patched": true`、`"oversized": false`（`injectedJsBytes <= 655360`）、`"codesignValid": true`、`"quarantinePresent": false`、`"gatekeeperSafe": true`、`"missingPlugins": []`。
 
 ### 验证飞书运行时日志
 
@@ -206,6 +207,13 @@ tail -n 3000 "$LOG" | grep -a -E "lark-api-injected|RunScript|SyntaxError" | tai
 
 ### 常见问题
 
+- **弹窗提示「“飞书”已损坏，无法打开。你应该将它移到废纸篓。」**：
+  - **原因**：`/Applications/Lark.app` 仍带有浏览器（Chrome/Safari 等）下载时附带的 `com.apple.quarantine` 隔离属性；修改 `Lark Framework.framework` 内的封签资源 `lark-api.asar` 后，macOS Gatekeeper 在启动时对隔离应用做深层验签就会拦截（外层 `codesign --verify` 虽通过，但深层验签失败）。
+  - **立即恢复**（无需重装飞书）：在本机终端执行：
+    ```bash
+    xattr -dr com.apple.quarantine /Applications/Lark.app
+    ```
+    （如提示权限不足且 `/Applications/Lark.app` 归属 `root`，前加 `sudo`；如报 `Operation not permitted`，先在「系统设置 → 隐私与安全性 → App 管理」授权终端）。更新到最新版后，`install.py` / `lark-reinject` 会在写盘前自动清理隔离属性，避免再次发生。
 - **提示 `Permission denied` / `Operation not permitted`**：前往「系统设置 → 隐私与安全性 → App 管理」勾选你使用的终端 App，再在**本机终端**重新执行 `lark-reinject`。
 - **更新插件前遇到飞书「提示页面异常」**：确认已升级到 `v0.2.0+` 并运行 `lark-reinject`。新版内置 `48 KiB` 内嵌预算 + `640 KiB` 硬护栏，彻底规避 Lark `704 KiB` 预加载截断问题。
 - **干净卸载**：
