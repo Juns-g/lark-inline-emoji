@@ -1,6 +1,6 @@
 {
   "name": "lark-inline-emoji",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Personal inline emoji (tag=10) favorites & local material library plugin for Lark / Feishu Desktop (macOS)",
   "license": "MIT",
   "private": false,

@@ -1389,7 +1389,7 @@
         var total = 0;
         for (var i = 0; i < state.catalogs.length; i++) total += state.catalogs[i].items.length;
         var api = window.__LARK_INLINE_EMOJI__ || {};
-        api.version = '0.2.0';
+        api.version = '0.2.1';
         api.state = state;
         api.favoritesCount = state.favorites.length;
         api.catalogsCount = state.catalogs.length;
@@ -1630,7 +1630,7 @@
       bootData();
       var ctrl = attachListeners();
       window.__LARK_INLINE_EMOJI__ = {
-        version: '0.2.0',
+        version: '0.2.1',
         state: state,
         open: openOverlay,
         close: closeOverlay,
