@@ -153,8 +153,34 @@ def check_and_recover(app, kit_home, lek_home=None, notify=True, auto_reinject=T
     return result
 
 
+def discover_authorized_python(tcc_lines=None, fallback=None):
+    """Prefer an existing Python 3 executable already listed in macOS App Management TCC."""
+    lines = tcc_lines
+    if lines is None:
+        try:
+            res = subprocess.run(
+                ['tccutil', 'list', '-s', 'SystemPolicyAppBundles'],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            lines = res.stdout.splitlines() if res.returncode == 0 else []
+        except Exception:
+            lines = []
+    for raw in lines:
+        cand = raw.strip()
+        if not cand.startswith('/'):
+            continue
+        base = os.path.basename(cand)
+        if not (base == 'python3' or base.startswith('python3.')):
+            continue
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return fallback or sys.executable
+
+
 def build_launch_agent_plist(app, kit_home, python_exe=None):
-    py = python_exe or sys.executable
+    py = python_exe or discover_authorized_python()
     watch_script = os.path.join(kit_home, 'app', 'tools', 'watch.py')
     log_path = os.path.join(kit_home, 'watcher.log')
     return {
@@ -176,9 +202,9 @@ def build_launch_agent_plist(app, kit_home, python_exe=None):
     }
 
 
-def install_watcher(app, kit_home):
+def install_watcher(app, kit_home, python_exe=None):
     os.makedirs(os.path.dirname(PLIST_PATH), exist_ok=True)
-    plist_data = build_launch_agent_plist(app, kit_home)
+    plist_data = build_launch_agent_plist(app, kit_home, python_exe=python_exe)
     with open(PLIST_PATH, 'wb') as f:
         plistlib.dump(plist_data, f, fmt=plistlib.FMT_XML)
     uid = str(os.getuid())
@@ -187,6 +213,7 @@ def install_watcher(app, kit_home):
     return {
         'plist': PLIST_PATH,
         'label': WATCHER_LABEL,
+        'python': plist_data['ProgramArguments'][0],
         'loaded': res.returncode == 0,
         'stderr': res.stderr.strip(),
     }

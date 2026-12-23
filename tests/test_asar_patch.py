@@ -240,3 +240,20 @@ class WatcherAndCliTests(unittest.TestCase):
             fp.write('ok')
         # Must not raise shutil.SameFileError when running from kit_home/app
         install._copy_if_distinct(f, f)
+
+    def test_discover_authorized_python_picks_existing_tcc_python3(self):
+        import watch
+        fake_py = os.path.join(self.tmp, 'python3.11')
+        with open(fake_py, 'w', encoding='utf-8') as f:
+            f.write('#!/bin/sh\n')
+        os.chmod(fake_py, 0o755)
+        picked = watch.discover_authorized_python(
+            tcc_lines=['/nonexistent/python3.11', 'com.example.app', fake_py],
+            fallback='/usr/bin/python3',
+        )
+        self.assertEqual(picked, fake_py)
+        fb = watch.discover_authorized_python(
+            tcc_lines=['/nonexistent/python3.11', 'com.example.app'],
+            fallback='/usr/bin/python3',
+        )
+        self.assertEqual(fb, '/usr/bin/python3')

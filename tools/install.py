@@ -56,16 +56,17 @@ def sync_app_files(kit_home):
     return feature_src
 
 
-def install_cli_wrapper(kit_home, bin_dir=None):
+def install_cli_wrapper(kit_home, bin_dir=None, python_exe=None):
     target_dir = os.path.expanduser(bin_dir or '~/.local/bin')
     os.makedirs(target_dir, exist_ok=True)
     wrapper = os.path.join(target_dir, 'lark-reinject')
     install_entry = os.path.join(kit_home, 'app', 'tools', 'install.py')
     watch_entry = os.path.join(kit_home, 'app', 'tools', 'watch.py')
+    default_py = python_exe or watch.discover_authorized_python(fallback='/usr/bin/python3')
     script = (
         '#!/usr/bin/env bash\n'
         'set -euo pipefail\n'
-        'PY="${PYTHON3:-/usr/bin/python3}"\n'
+        'PY="${PYTHON3:-%s}"\n'
         'if [ ! -x "$PY" ]; then PY="$(command -v python3)"; fi\n'
         'case "${1:-}" in\n'
         '  --status|status)\n'
@@ -83,6 +84,7 @@ def install_cli_wrapper(kit_home, bin_dir=None):
         '    ;;\n'
         'esac\n'
     ) % (
+        default_py,
         json.dumps(install_entry),
         json.dumps(watch_entry),
         json.dumps(install_entry),
