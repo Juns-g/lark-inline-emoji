@@ -1,0 +1,24 @@
+{
+  "id": "my-inline-pack",
+  "name": "My Inline Emojis",
+  "kind": "inline",
+  "order": 1,
+  "groups": [
+    {
+      "id": "favorites",
+      "name": "Everyday",
+      "items": [
+        {
+          "key": "DULLSTARE",
+          "label": "DullStare",
+          "imageKey": "emoji_dullstare.png"
+        },
+        {
+          "key": "7000000000000000001",
+          "label": "ThinkCat",
+          "imageKey": "v3_0000_example_image_key"
+        }
+      ]
+    }
+  ]
+}

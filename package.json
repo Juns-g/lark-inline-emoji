@@ -1,0 +1,12 @@
+{
+  "name": "lark-inline-emoji",
+  "version": "0.1.0",
+  "description": "Personal inline emoji favorites and local material library plugin for Lark / Feishu Desktop (macOS)",
+  "license": "MIT",
+  "private": false,
+  "scripts": {
+    "test:py": "python3 -m unittest discover -s tests -p 'test_*.py' -v",
+    "test:js": "node --test tests/test_inline_emoji.mjs",
+    "test": "npm run test:py && npm run test:js"
+  }
+}

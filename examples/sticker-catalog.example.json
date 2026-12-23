@@ -1,0 +1,22 @@
+{
+  "id": "my-sticker-pack",
+  "name": "Custom Stickers",
+  "kind": "sticker-image",
+  "order": 2,
+  "cdnBase": "https://cdn.example.com/static-resource/v1/",
+  "reactionCdnBase": "https://cdn.example.com/reaction/",
+  "groups": [
+    {
+      "id": "memes",
+      "name": "Reactions",
+      "items": [
+        {
+          "label": "CoolCat",
+          "imageKey": "v2_00000000-0000-0000-0000-000000000001",
+          "width": 128,
+          "height": 128
+        }
+      ]
+    }
+  ]
+}
