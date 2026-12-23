@@ -257,3 +257,65 @@ class WatcherAndCliTests(unittest.TestCase):
             fallback='/usr/bin/python3',
         )
         self.assertEqual(fb, '/usr/bin/python3')
+
+    def test_catalog_builder_bounds_embedded_payload_while_preserving_full_live_json(self):
+        cat_dir = os.path.join(self.kit_home, 'catalogs')
+        os.makedirs(cat_dir, exist_ok=True)
+        with open(os.path.join(cat_dir, 'small-inline.json'), 'w', encoding='utf-8') as f:
+            json.dump({
+                'id': 'small-inline',
+                'name': 'Small Inline',
+                'kind': 'inline',
+                'order': 10,
+                'groups': [{'id': 'g1', 'name': 'G1', 'items': [{'key': '100', 'label': 'Smile', 'imageKey': 'v2_a'}]}],
+            }, f)
+        big_items = [{'imageKey': 'v2_img_%05d_%s' % (i, hex(i * 2654435761 & 0xffffffff)), 'label': 'Sticker %d %s' % (i, hex(i * 1597334677 & 0xffffffff))} for i in range(1500)]
+        with open(os.path.join(cat_dir, 'huge-stickers.json'), 'w', encoding='utf-8') as f:
+            json.dump({
+                'id': 'huge-stickers',
+                'name': 'Huge Stickers',
+                'kind': 'sticker-image',
+                'order': 20,
+                'cdnBase': 'https://cdn.example.com/static/',
+                'groups': [{'id': 'big', 'name': 'Big', 'items': big_items}],
+            }, f)
+        info = catalog_builder.build_bundle(self.kit_home, allow_network=False, max_embed_b64_bytes=4096)
+        self.assertEqual(info['embeddedCatalogs'], ['small-inline'])
+        self.assertLessEqual(info['embeddedB64Bytes'], 4096)
+        with open(info['liveJson'], 'r', encoding='utf-8') as f:
+            live = json.load(f)
+        self.assertEqual([c['id'] for c in live['catalogs']], ['small-inline', 'huge-stickers'])
+        self.assertEqual(len(live['catalogs'][1]['items']), 1500)
+
+    def test_asar_patch_enforces_size_guardrail_and_strips_embedded_fallback(self):
+        app, asar_path = make_fake_lark_app(self.tmp, b'/* base */' + (b'x' * 50000))
+        data_js = os.path.join(self.tmp, 'catalog-data.js')
+        with open(data_js, 'w', encoding='utf-8') as f:
+            f.write(
+                'window.__LARK_INLINE_EMOJI_DATA_GZ__="' + ('A' * 30000) + '";\n'
+                'window.__LARK_INLINE_EMOJI_LIVE_URL__="file:///tmp/live.json";\n'
+                'window.__LARK_INLINE_EMOJI_STAMP_URL__="file:///tmp/live.stamp";\n'
+            )
+        tiny_feat = os.path.join(self.tmp, 'tiny.js')
+        with open(tiny_feat, 'w', encoding='utf-8') as f:
+            f.write('console.log("ok");\n')
+        # With tight limit (60000), patch_asar auto-strips DATA_GZ while preserving LIVE_URL
+        res = asar_patch.patch_asar(app, tiny_feat, data_js_path=data_js, kit_home=self.kit_home, max_injected_bytes=60000)
+        self.assertTrue(res['strippedEmbeddedData'])
+        self.assertLessEqual(res['injectedJsBytes'], 60000)
+        _, _, files = asar_patch.read_asar(asar_path)
+        js = files[('lark-api-injected.js',)].decode('utf-8')
+        self.assertNotIn('__LARK_INLINE_EMOJI_DATA_GZ__', js)
+        self.assertIn('__LARK_INLINE_EMOJI_LIVE_URL__', js)
+
+        # If base + feature STILL exceeds limit, patch_asar refuses to write broken asar
+        with self.assertRaises(SystemExit):
+            asar_patch.patch_asar(app, tiny_feat, data_js_path=data_js, kit_home=self.kit_home, max_injected_bytes=10000)
+
+    def test_watcher_treats_oversized_asar_as_needing_reinject(self):
+        import watch
+        missing = watch.missing_plugins(
+            {'patched': True, 'oversized': True, 'coexistingPlugins': ['lark-emoji-kit']},
+            ['lark-emoji-kit', 'lark-inline-emoji'],
+        )
+        self.assertEqual(missing, ['lark-inline-emoji'])

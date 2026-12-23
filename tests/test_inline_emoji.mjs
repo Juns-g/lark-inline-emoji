@@ -110,3 +110,69 @@ test('resolveImageUrls uses native-resource://sdk/image and CDN fallback for sti
   assert.equal(stickerUrls.primary, 'native-resource://sdk/image?key=v2_0000_one');
   assert.equal(stickerUrls.fallback, 'https://cdn.example.com/static/v2_0000_one');
 });
+
+test('live bundle data takes precedence over late embedded bundle without clobbering API handle', () => {
+  const { sandbox: win } = loadPluginInSandbox();
+  // Minimal DOM stubs for start()
+  const makeEl = (tag) => ({
+    tagName: String(tag || 'DIV').toUpperCase(),
+    id: '',
+    className: '',
+    innerHTML: '',
+    textContent: '',
+    style: {},
+    classList: {
+      _s: new Set(),
+      add(c) { this._s.add(c); },
+      remove(c) { this._s.delete(c); },
+      contains(c) { return this._s.has(c); },
+    },
+    appendChild() {},
+    addEventListener() {},
+    setAttribute() {},
+    getAttribute() { return ''; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    contains() { return false; },
+  });
+  win.document.getElementById = () => null;
+  win.document.createElement = makeEl;
+  win.document.head = makeEl('head');
+  win.document.body = makeEl('body');
+  win.document.documentElement = makeEl('html');
+  win.document.addEventListener = () => {};
+  win.document.querySelector = () => null;
+  win.document.querySelectorAll = () => [];
+  win.addEventListener = () => {};
+  win.localStorage = { _m: new Map(), getItem(k) { return this._m.get(k) || null; }, setItem(k, v) { this._m.set(k, String(v)); } };
+
+  win.__LARK_INLINE_EMOJI_START__();
+  const api = win.__LARK_INLINE_EMOJI__;
+  assert.equal(api.version, '0.2.0');
+  assert.equal(typeof api.open, 'function');
+  assert.equal(typeof api.close, 'function');
+  assert.equal(typeof api.insertInlineEmoji, 'function');
+
+  // Apply live data with 2 catalogs
+  api.applyBundleData({
+    favorites: [{ key: '100', label: 'A', imageKey: 'v2_a' }],
+    catalogs: [
+      { id: 'c1', name: 'Inline', kind: 'inline', groups: [{ id: 'g1', name: 'G1', count: 1 }], items: [['100', 'A', 'v2_a', 0]] },
+      { id: 'c2', name: 'Stickers', kind: 'sticker-image', cdnBase: 'https://cdn.example.com/', groups: [{ id: 'g2', name: 'G2', count: 1 }], items: [['v2_b', 'B', 0]] },
+    ],
+  }, 'live:1', true);
+  assert.equal(api.liveLoaded, true);
+  assert.equal(api.catalogsCount, 2);
+  assert.equal(api.totalCatalogItems, 2);
+
+  // Late embedded bundle (only 1 catalog) must NOT overwrite live catalogs
+  api.applyBundleData({
+    favorites: [{ key: '100', label: 'A', imageKey: 'v2_a' }],
+    catalogs: [
+      { id: 'c1', name: 'Inline', kind: 'inline', groups: [{ id: 'g1', name: 'G1', count: 1 }], items: [['100', 'A', 'v2_a', 0]] },
+    ],
+  }, 'embedded:late', false);
+  assert.equal(api.catalogsCount, 2);
+  assert.equal(api.totalCatalogItems, 2);
+  assert.equal(typeof api.open, 'function');
+});

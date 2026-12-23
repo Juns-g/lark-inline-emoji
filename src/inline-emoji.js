@@ -220,6 +220,8 @@
       lastPanelHooks: null,
       liveStampSeen: '',
       liveInFlight: false,
+      liveApplied: false,
+      lastLiveError: '',
     };
 
     function loadFavoritesFromStorage() {
@@ -1382,8 +1384,29 @@
     }
 
     // ---------- Data loading (gzipped embedded bundle + live file hot-reload) ----------
-    function applyBundleData(data, seedDigest) {
+    function syncDebugHandle() {
+      try {
+        var total = 0;
+        for (var i = 0; i < state.catalogs.length; i++) total += state.catalogs[i].items.length;
+        var api = window.__LARK_INLINE_EMOJI__ || {};
+        api.version = '0.2.0';
+        api.state = state;
+        api.favoritesCount = state.favorites.length;
+        api.catalogsCount = state.catalogs.length;
+        api.totalCatalogItems = total;
+        api.liveLoaded = state.liveApplied;
+        api.liveStamp = state.liveStampSeen;
+        api.lastLiveError = state.lastLiveError;
+        api.open = openOverlay;
+        api.close = closeOverlay;
+        window.__LARK_INLINE_EMOJI__ = api;
+      } catch (e) {}
+    }
+
+    function applyBundleData(data, seedDigest, isLive) {
       if (!data || typeof data !== 'object') return;
+      if (!isLive && state.liveApplied) return;
+      if (isLive) state.liveApplied = true;
       if (Array.isArray(data.catalogs)) {
         var expanded = [];
         for (var i = 0; i < data.catalogs.length; i++) {
@@ -1408,6 +1431,7 @@
           }
         }
       }
+      syncDebugHandle();
       if (state.open) renderPanel();
     }
 
@@ -1424,15 +1448,24 @@
 
     function bootData() {
       state.favorites = loadFavoritesFromStorage();
+      syncDebugHandle();
       var b64 = window.__LARK_INLINE_EMOJI_DATA_GZ__;
       if (b64) {
         decodeGzipBase64(b64)
           .then(function (txt) {
-            applyBundleData(JSON.parse(txt), 'embedded:' + b64.slice(0, 24));
+            applyBundleData(JSON.parse(txt), 'embedded:' + b64.slice(0, 24), false);
           })
-          .catch(function () {});
-      } else if (window.__LARK_INLINE_EMOJI_DATA__) {
-        applyBundleData(window.__LARK_INLINE_EMOJI_DATA__, 'direct');
+          .catch(function () {})
+          .finally(function () {
+            try {
+              window.__LARK_INLINE_EMOJI_DATA_GZ__ = null;
+            } catch (e) {}
+            startLivePolling();
+          });
+        return;
+      }
+      if (window.__LARK_INLINE_EMOJI_DATA__) {
+        applyBundleData(window.__LARK_INLINE_EMOJI_DATA__, 'direct', false);
       }
       startLivePolling();
     }
@@ -1441,8 +1474,11 @@
       var liveUrl = window.__LARK_INLINE_EMOJI_LIVE_URL__ || '';
       var stampUrl = window.__LARK_INLINE_EMOJI_STAMP_URL__ || '';
       if (!liveUrl || !stampUrl) return;
-      function poll() {
-        if (state.liveInFlight || document.visibilityState === 'hidden') return;
+      function poll(force) {
+        if (state.liveInFlight) return;
+        try {
+          if (!force && document.visibilityState === 'hidden') return;
+        } catch (e) {}
         state.liveInFlight = true;
         var sep = stampUrl.indexOf('?') === -1 ? '?' : '&';
         fetch(stampUrl + sep + '_t=' + Date.now(), { cache: 'no-store' })
@@ -1452,7 +1488,7 @@
           })
           .then(function (stamp) {
             var s = String(stamp || '').trim();
-            if (!s || s === state.liveStampSeen) return;
+            if (!s || (!force && s === state.liveStampSeen)) return;
             var sep2 = liveUrl.indexOf('?') === -1 ? '?' : '&';
             return fetch(liveUrl + sep2 + '_t=' + Date.now(), { cache: 'no-store' })
               .then(function (r) {
@@ -1461,16 +1497,22 @@
               })
               .then(function (obj) {
                 state.liveStampSeen = s;
-                applyBundleData(obj, 'live:' + s);
+                state.lastLiveError = '';
+                applyBundleData(obj, 'live:' + s, true);
               });
           })
-          .catch(function () {})
+          .catch(function (err) {
+            state.lastLiveError = err && err.message ? err.message : String(err || 'fetch failed');
+            syncDebugHandle();
+          })
           .finally(function () {
             state.liveInFlight = false;
           });
       }
-      poll();
-      setInterval(poll, LIVE_POLL_MS);
+      poll(true);
+      setInterval(function () {
+        poll(false);
+      }, LIVE_POLL_MS);
     }
 
     // ---------- Global listeners (panel tracker, hotkey, message quick-save) ----------
@@ -1588,7 +1630,7 @@
       bootData();
       var ctrl = attachListeners();
       window.__LARK_INLINE_EMOJI__ = {
-        version: '0.1.0',
+        version: '0.2.0',
         state: state,
         open: openOverlay,
         close: closeOverlay,
@@ -1602,6 +1644,7 @@
         applyBundleData: applyBundleData,
         renderPanel: renderPanel,
       };
+      syncDebugHandle();
     }
 
     if (TEST_MODE) {

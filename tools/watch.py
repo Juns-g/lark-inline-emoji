@@ -42,7 +42,7 @@ def missing_plugins(status, expected):
     missing = []
     if 'lark-emoji-kit' in expected and 'lark-emoji-kit' not in status.get('coexistingPlugins', []):
         missing.append('lark-emoji-kit')
-    if 'lark-inline-emoji' in expected and not status.get('patched'):
+    if 'lark-inline-emoji' in expected and (not status.get('patched') or status.get('oversized')):
         missing.append('lark-inline-emoji')
     return missing
 

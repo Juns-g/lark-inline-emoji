@@ -1,9 +1,25 @@
 {
   "name": "lark-inline-emoji",
-  "version": "0.1.0",
-  "description": "Personal inline emoji favorites and local material library plugin for Lark / Feishu Desktop (macOS)",
+  "version": "0.2.0",
+  "description": "Personal inline emoji (tag=10) favorites & local material library plugin for Lark / Feishu Desktop (macOS)",
   "license": "MIT",
   "private": false,
+  "homepage": "https://github.com/Juns-g/lark-inline-emoji#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Juns-g/lark-inline-emoji.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Juns-g/lark-inline-emoji/issues"
+  },
+  "keywords": [
+    "lark",
+    "feishu",
+    "emoji",
+    "desktop-plugin",
+    "macos",
+    "agent-skill"
+  ],
   "scripts": {
     "test:py": "python3 -m unittest discover -s tests -p 'test_*.py' -v",
     "test:js": "node --test tests/test_inline_emoji.mjs",

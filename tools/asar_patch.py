@@ -31,6 +31,10 @@ MARKER_END = b'/* LARK_INLINE_EMOJI_END */\n'
 OTHER_MARKERS = {
     'lark-emoji-kit': b'/* LARK_EMOJI_KIT_START */',
 }
+# Hard guardrail: Lark Desktop's ShellAPI preload loader truncates / overruns
+# lark-api-injected.js at 704 KiB (0xB0000 = 720,896 bytes) on macOS arm64,
+# causing V8 compile failure ("Page error"). Keep a 64 KiB safety margin.
+MAX_INJECTED_JS_BYTES = 640 * 1024
 
 
 def find_webcontent(app):
@@ -151,11 +155,25 @@ def strip_own_marker(content):
     return content
 
 
-def build_injection(feature_js_path, data_js_path=None):
+def _strip_embedded_data_gz(data_js):
+    """Drop window.__LARK_INLINE_EMOJI_DATA_GZ__ while keeping LIVE_URL & STAMP_URL."""
+    kept = []
+    for line in data_js.splitlines(True):
+        if line.lstrip().startswith('window.__LARK_INLINE_EMOJI_DATA_GZ__='):
+            continue
+        kept.append(line)
+    return ''.join(kept)
+
+
+def build_injection(feature_js_path, data_js_path=None, strip_embedded_data=False):
     chunks = []
     if data_js_path and os.path.isfile(data_js_path):
         with open(data_js_path, 'r', encoding='utf-8') as f:
-            chunks.append(f.read())
+            data_src = f.read()
+        if strip_embedded_data:
+            data_src = _strip_embedded_data_gz(data_src)
+        if data_src.strip():
+            chunks.append(data_src)
     if not os.path.isfile(feature_js_path):
         raise SystemExit('missing feature script: ' + feature_js_path)
     with open(feature_js_path, 'r', encoding='utf-8') as f:
@@ -195,6 +213,9 @@ def inspect_status(app, kit_home=KIT_HOME):
         'build': build,
         'asar': asar_path,
         'asarBytes': os.path.getsize(asar_path),
+        'injectedJsBytes': len(content),
+        'maxInjectedJsBytes': MAX_INJECTED_JS_BYTES,
+        'oversized': len(content) > MAX_INJECTED_JS_BYTES,
         'patched': MARKER_START in content,
         'coexistingPlugins': coexisting,
         'backupExists': os.path.isfile(os.path.join(bdir, 'lark-api.asar')),
@@ -202,7 +223,7 @@ def inspect_status(app, kit_home=KIT_HOME):
     }
 
 
-def patch_asar(app, feature_js_path, data_js_path=None, kit_home=KIT_HOME, dry_run=False):
+def patch_asar(app, feature_js_path, data_js_path=None, kit_home=KIT_HOME, dry_run=False, max_injected_bytes=MAX_INJECTED_JS_BYTES):
     version, wc = find_webcontent(app)
     asar_path = os.path.join(wc, 'lark-api.asar')
     app_key, exec_sha, build = app_identity(app, version)
@@ -228,9 +249,22 @@ def patch_asar(app, feature_js_path, data_js_path=None, kit_home=KIT_HOME, dry_r
 
     base_js = strip_own_marker(current)
     coexisting = [name for name, m in OTHER_MARKERS.items() if m in base_js]
-    injection = build_injection(feature_js_path, data_js_path)
+    stripped_embedded_data = False
+    injection = build_injection(feature_js_path, data_js_path, strip_embedded_data=False)
+    combined_js = base_js + b'\n;\n' + injection
+    if len(combined_js) > max_injected_bytes and data_js_path:
+        # Fallback: strip embedded DATA_GZ and rely on file:// live-data.json
+        injection = build_injection(feature_js_path, data_js_path, strip_embedded_data=True)
+        combined_js = base_js + b'\n;\n' + injection
+        stripped_embedded_data = True
+    if len(combined_js) > max_injected_bytes:
+        raise SystemExit(
+            'Refusing to write lark-api.asar: combined lark-api-injected.js is %d bytes '
+            '(base %d + injection %d), exceeding safe limit %d bytes (Lark preload buffer ceiling ~704 KiB).'
+            % (len(combined_js), len(base_js), len(injection), max_injected_bytes)
+        )
     new_files = dict(files)
-    new_files[('lark-api-injected.js',)] = base_js + b'\n;\n' + injection
+    new_files[('lark-api-injected.js',)] = combined_js
     out, new_hash = build_asar(header, entries, new_files)
 
     if not dry_run:
@@ -256,6 +290,9 @@ def patch_asar(app, feature_js_path, data_js_path=None, kit_home=KIT_HOME, dry_r
         'version': version,
         'asar': asar_path,
         'size': len(out),
+        'injectedJsBytes': len(combined_js),
+        'maxInjectedJsBytes': max_injected_bytes,
+        'strippedEmbeddedData': stripped_embedded_data,
         'injectionBytes': len(injection),
         'headerHash': new_hash,
         'coexistingPlugins': coexisting,

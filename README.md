@@ -1,90 +1,245 @@
 # lark-inline-emoji
 
-Personal **inline emoji (`tag=10`) favorites** & **local material library** plugin for **Lark / Feishu Desktop (macOS)**.
+> macOS 飞书 / Lark 桌面端 **行内小表情（`tag=10`）收藏与本地素材库** 插件。  
+> Personal **inline emoji (`tag=10`) favorites** & **local material library** plugin for **Lark / Feishu Desktop (macOS)**.
 
-飞书 / Lark 桌面端（macOS）**行内小表情收藏与本地素材库**插件——支持收藏任意行内表情（含隐藏/自定义数字 key）、连续点击混文字插入、从聊天消息一键收藏，以及浏览本地 JSON 素材库。
+- **零外部依赖**：纯 Python 3 标准库安装/补丁器 + 原生 ES2019 注入脚本。
+- **不破坏签名与权限**：仅增量修补 `lark-api.asar`，绝不修改 `Info.plist`，保持 Apple 签名与 macOS 截屏/钥匙串 TCC 权限有效。
+- **插件友好共存**：独立 Marker 隔离，自动保留并支持一键联动重注 [`lark-emoji-kit`](https://github.com/search?q=lark-emoji-kit)。
+- **防更新失效 + 防超限崩溃**：内置 `lark-reinject` 命令、macOS `LaunchAgent` 更新自愈守护，以及针对 Lark `704 KiB` 预加载上限的 `640 KiB` 硬护栏。
 
-## Features / 核心能力
+---
 
-- **★ Inline Emoji Favorites / 行内小表情收藏**：
-  - Click to insert directly into the active chat composer **without closing the panel** (supports consecutive left-to-right clicks mixed with text, sent as native `tag=10` inline emojis).
-  - Supports hidden / custom numeric inline keys (`key` or `key=label`), while rejecting `v2_`/`v3_`/`img_` sticker image keys with a clear hint.
-  - Manage mode for clean deletion + JSON export/import backup.
-- **Local Material Library / 本地素材库**：
-  - Drop custom `.json` catalogs into `~/.lark-inline-emoji/catalogs/` (kept strictly outside this repo).
-  - Supports **inline emoji catalogs** (5-column grid, click to insert immediately, corner star to favorite, group filter chips with smooth edge fade, one-click「收藏本组」) and **sticker-image catalogs** (4-column preview, click to copy PNG for `⌘V` paste).
-- **Quick-Save from Chat Messages / 聊天消息一键收藏**：
-  - Right-click any inline emoji (`data-lark-emoji-key`) in chat history to pop a subtle `★ 收藏行内表情` button without blocking Lark's native context menu.
-- **Native Look & Coexistence / 原生风格与插件共存**：
-  - Auto-detects Light & Dark themes; renders inside an isolated `document.body` portal (never mutates React-managed DOM nodes).
-  - Floating `★ 行内收藏` button + global hotkey `⌥⇧E` (`Alt+Shift+E`).
-  - **Incremental marker-isolated patching** (`/* LARK_INLINE_EMOJI_START */ ... /* LARK_INLINE_EMOJI_END */`) on `lark-api.asar`: preserves other marker-based plugins (such as `lark-emoji-kit`), never modifies `Info.plist` (keeps macOS code signature and TCC permissions intact).
-- **Zero External Runtime Dependencies / 零依赖**：
-  - Pure Python 3 stdlib installer + vanilla ES2019 in-app script.
+## 🤖 给 AI Agent 的安装与使用方式（AI-Native Quick Start）
 
-## Quick Start / 安装与使用
+本仓库内置标准 [`SKILL.md`](SKILL.md)，专门为 **Claude Code / Codex / Antigravity / Cursor / OpenCode** 等 AI Agent 提供确定性的安装、配库、验收、更新恢复与排障流程（包含 macOS TCC 权限边界、`Info.plist` 签名红线、`704 KiB` 预加载限制与真实日志验收命令）。
 
-> **macOS App Management Permission**: Modifying `/Applications/Lark.app` requires your terminal app to have **App Management** permission in `System Settings → Privacy & Security → App Management`. Run the commands below directly in your local macOS terminal (not over SSH).
+### 方式 1：一句话交给你的 AI Agent（最省事）
+
+直接把下面这段话发给正在本机运行、具备终端权限的 AI Agent：
+
+```text
+请先阅读 https://raw.githubusercontent.com/Juns-g/lark-inline-emoji/main/SKILL.md，
+然后按其中的步骤帮我安装 lark-inline-emoji 到本机 /Applications/Lark.app：
+1. 克隆仓库到 ~/.local/src/lark-inline-emoji（避免放到 ~/Documents 或 ~/Desktop）
+2. 如已安装 ~/.lark-emoji-kit，使用 --reapply-all 保持双插件共存
+3. 同时安装 lark-reinject 命令和自动更新守护（--install-cli --install-watcher）
+4. 安装后按 SKILL.md 完成 --status 与飞书 apollo 日志的 RunScriptend, result=1 验收
+```
+
+### 方式 2：安装为可复用的 Agent Skill
+
+如果你使用支持标准 Agent Skills 的工具（Claude Code / Codex / Antigravity / Cursor / skills CLI）：
 
 ```bash
-git clone https://github.com/Juns-g/lark-inline-emoji.git
-cd lark-inline-emoji
+# 通过 skills CLI 安装（自动识别根目录 SKILL.md）
+npx skills add Juns-g/lark-inline-emoji
+```
 
-# 1. Install into /Applications/Lark.app (auto-restarts Lark)
+或手动拉取到全局技能目录（任选你的 Agent 读取的目录）：
+
+```bash
+# 通用 ~/.agents/skills（Codex / Antigravity / 多 Agent 共享）
+mkdir -p ~/.agents/skills/lark-inline-emoji
+curl -fsSL https://raw.githubusercontent.com/Juns-g/lark-inline-emoji/main/SKILL.md \
+  -o ~/.agents/skills/lark-inline-emoji/SKILL.md
+
+# Claude Code 专属目录（如需）
+mkdir -p ~/.claude/skills/lark-inline-emoji
+cp ~/.agents/skills/lark-inline-emoji/SKILL.md ~/.claude/skills/lark-inline-emoji/SKILL.md
+```
+
+之后只要对 AI 说：
+- 「帮我把 `my-emojis.json` 导入飞书行内表情库并生效」
+- 「飞书刚自动更新了，帮我检查并恢复表情插件」
+- 「排查一下飞书表情插件状态 / 干净卸载 `lark-inline-emoji`」
+
+AI 会自动按 [`SKILL.md`](SKILL.md) 执行并在完成后用真实日志验收。
+
+### 给 AI Agent 的 4 条核心红线（摘要）
+
+1. **绝不改 `Contents/Info.plist`**：改了会导致 `codesign` 失效、截屏与钥匙串权限异常。
+2. **不绕过 macOS TCC**：远程 SSH / 无「App 管理」权限的进程写 `/Applications/Lark.app` 会被系统拦截（`Operation not permitted`），需由本机已授权终端或已授权 Python 的 LaunchAgent 执行。
+3. **严守 `640 KiB` 预加载体积上限**：Lark 桌面端 `ShellAPI` 加载 `lark-api-injected.js` 存在 `704 KiB`（`0xB0000`）缓冲上限，超限会截断并触发「提示页面异常」。本工具自动将内嵌 gzip 控制在 `≤ 48 KiB`，全量词库经 `~/.lark-inline-emoji/live-data.json` 热加载。
+4. **必须做双验收**：`install.py --status`（`patched: true`, `oversized: false`, `codesignValid: true`）+ 飞书 `apollo_YYYY.MMDD.log` 中 `lark-api-injected.js` 全部 `RunScriptend, result=1` 且 0 条 `SyntaxError`。
+
+---
+
+## ✨ 核心功能 / Features
+
+- **★ 行内小表情收藏（`tag=10`）**
+  - 点击即直接插入当前聊天输入框，**面板不自动关闭**，支持从左到右连续点击、与文字混排发送。
+  - 支持批量添加隐藏 / 自定义行内数字 Key（支持 `key` 或 `key=显示名`），自动拦截 `v2_`/`v3_`/`img_` 等贴纸图 Key 并给出清晰提示。
+  - 内置管理模式（单删 / 清空）与 JSON 导出 / 导入备份。
+- **本地 & 远端素材库（Material Library）**
+  - 只需把 `.json` 放入 `~/.lark-inline-emoji/catalogs/`（完全隔离在 Git 仓库之外）。
+  - **行内表情库（`kind: "inline"`）**：5 列紧凑网格，点击即插入，角标星号一键收藏，分组筛选条带渐变过渡与「收藏本组」。
+  - **大贴纸素材库（`kind: "sticker-image"`）**：4 列缩略图浏览，点击复制 PNG 图像到剪贴板，直接在聊天框 `⌘V` 发送；支持通过 `live-data.json` 热加载数千条素材，不占预加载包体积。
+- **聊天记录右键一键收藏**
+  - 在任意聊天消息中的行内表情（`[data-lark-emoji-key]`）上右键，弹出轻量 `★ 收藏行内表情` 胶囊按钮，不干扰飞书原生右键菜单。
+- **原生外观 & 无侵入隔离**
+  - 自动适配浅色 / 深色主题；UI 挂载在独立 `document.body` Portal 中，绝不修改飞书 React 管理的 DOM 节点。
+  - 随原生表情面板自动定位悬浮按钮 `★ 行内收藏`，支持全局快捷键 `⌥⇧E`（`Alt+Shift+E`）随时呼出、`Esc` 关闭。
+
+---
+
+## 🚀 手动安装 / Quick Start
+
+> **macOS 权限提示**：修补 `/Applications/Lark.app` 需要当前终端具备 **「系统设置 → 隐私与安全性 → App 管理」** 权限。请直接在 macOS 本机终端执行（不要在未授权的远程 SSH 中直接写 `/Applications`）。
+
+```bash
+git clone https://github.com/Juns-g/lark-inline-emoji.git ~/.local/src/lark-inline-emoji
+cd ~/.local/src/lark-inline-emoji
+
+# 1. 仅安装本插件（自动备份原版 asar 并重启飞书）
 python3 tools/install.py
 
-# Or, if you also use lark-emoji-kit, re-apply both cleanly in one command:
+# 或：如果你同时装了 lark-emoji-kit，推荐用 --reapply-all 按顺序联动注入，确保双插件共存
 python3 tools/install.py --reapply-all
+
+# 2. 安装命令行助手 lark-reinject 与自动更新监控 LaunchAgent（推荐）
+python3 tools/install.py --install-cli --install-watcher
 ```
 
-### Add Local Catalogs or Seed Favorites / 导入本地素材库与收藏
+---
 
-```bash
-# Import a local catalog JSON (copied into ~/.lark-inline-emoji/catalogs/)
-python3 tools/install.py --add-catalog /path/to/my-inline-catalog.json
+## ⌨️ 日常使用速查 / Usage
 
-# Import seed favorites JSON (copied into ~/.lark-inline-emoji/favorites.json)
-python3 tools/install.py --import-favorites /path/to/favorites.json
+| 操作 | 方式 |
+|---|---|
+| 打开面板 | 点开飞书原生表情面板后点击右下角 **`★ 行内收藏`**，或随时按 **`⌥⇧E`**（`Alt+Shift+E`） |
+| 关闭面板 | 按 **`Esc`** 或点击面板外部区域 |
+| 连续插入行内表情 | 在「收藏」或「行内素材库」中连续点击表情，自动按从左到右顺序插入输入框并保持焦点 |
+| 收藏聊天里的行内表情 | 在聊天记录里的行内小表情上 **右键** → 点击 **`★ 收藏行内表情`** |
+| 手动添加 / 批量导入 | 面板内输入行内 Key（每行一条，支持 `7000000000000000001=思考猫`），或使用 JSON 导出/导入 |
+| 发送贴纸素材库图片 | 切换到贴纸库 Tab → 点击任意贴纸自动复制 PNG → 在聊天输入框按 **`⌘V`** 粘贴发送 |
+
+---
+
+## 📦 导入本地素材库与初始收藏 / Catalogs & Favorites
+
+所有个人数据统一存放在 **`~/.lark-inline-emoji/`** 下，升级或重新克隆仓库均不会丢失：
+
+```text
+~/.lark-inline-emoji/
+├── favorites.json          # 初始收藏种子（会与飞书 localStorage 自动去重合并）
+├── catalogs/               # 你的自定义素材库 JSON（支持多个文件）
+│   └── .cache/             # remoteUrl 远端素材库的本地 24h 缓存
+├── live-data.json          # 全量运行时数据（供飞书内 file:// 热加载）
+├── live-data.stamp         # 变更戳（供热加载增量检测）
+├── backup/                 # 按版本号 + 可执行文件哈希分目录保存的原版 asar 备份
+└── app/                    # 安装后的脚本副本（供 lark-reinject 与 LaunchAgent 运行）
 ```
 
-See [`examples/inline-catalog.example.json`](examples/inline-catalog.example.json) and [`examples/sticker-catalog.example.json`](examples/sticker-catalog.example.json) for the catalog schema.
-
-### Status & Uninstall / 状态查询与卸载
+### 导入命令
 
 ```bash
-# Inspect version, markers, coexisting plugins, and codesign status
+cd ~/.local/src/lark-inline-emoji
+
+# 导入一个或多个素材库 JSON（自动拷贝到 ~/.lark-inline-emoji/catalogs/ 并重建索引）
+python3 tools/install.py --add-catalog /path/to/my-inline-catalog.json --reapply-all
+
+# 导入初始收藏列表（自动拷贝到 ~/.lark-inline-emoji/favorites.json）
+python3 tools/install.py --import-favorites /path/to/favorites.json --reapply-all
+```
+
+### 素材库 JSON 格式示例
+
+- 行内小表情库（`kind: "inline"`）：见 [`examples/inline-catalog.example.json`](examples/inline-catalog.example.json)
+- 贴纸素材库（`kind: "sticker-image"`，支持本地 `groups` 或 `remoteUrl`）：见 [`examples/sticker-catalog.example.json`](examples/sticker-catalog.example.json)
+
+> **两套体系区别**：飞书行内小表情（`tag=10`）使用数字或短英文 Key（如 `DULLSTARE`、`7000000000000000001`），可与文字同行混排；而 `v2_` / `v3_` / `img_` 开头的是贴纸图片资源 Key，只能用于贴纸库复制发送，不能作为行内表情 Key。
+
+---
+
+## 🔄 飞书更新后的自动检测与一键恢复 / Auto-Update Recovery
+
+飞书桌面端自动更新或手动升级时会覆盖 `lark-api.asar`。本插件提供双层恢复方案：
+
+### 1. 一键恢复命令 `lark-reinject`
+
+安装时会自动写入 `~/.local/bin/lark-reinject`（请确保 `~/.local/bin` 在 `PATH` 中）：
+
+```bash
+lark-reinject            # 按顺序重注 lark-emoji-kit（若已装）+ lark-inline-emoji，验签并重启飞书
+lark-reinject --status   # 查看双插件状态、注入体积、签名状态与 watcher 状态
+lark-reinject --check    # 静默检查（缺失或超限时输出 1 行提醒并返回退出码 2）
+lark-reinject --uninstall # 仅卸载 lark-inline-emoji（保留 lark-emoji-kit）
+```
+
+### 2. 自动监控守护 `LaunchAgent`
+
+启用后，系统会监听 `/Applications/Lark.app/Contents/Info.plist` 与 `Versions/` 目录变化（并每 5 分钟兜底巡检一次）：
+- 自动发现 `tccutil list -s SystemPolicyAppBundles` 中已授权的 `python3`，若具备权限则后台自动完成双插件重注并发送系统通知提示重启飞书；
+- 若后台无写权限，每个新版本仅推送 **1 次** macOS 通知提醒你运行 `lark-reinject`，不刷屏；
+- 若检测到 `lark-api-injected.js` 超出 `640 KiB` 安全阈值，也会自动触发自愈重注。
+
+```bash
+python3 tools/install.py --install-watcher    # 启用自动更新守护
+python3 tools/install.py --uninstall-watcher  # 关闭并移除守护
+```
+
+---
+
+## 🩺 验证与排障 / Verification & Troubleshooting
+
+### 查看状态
+
+```bash
+lark-reinject --status
+# 或
 python3 tools/install.py --status
-
-# Remove ONLY lark-inline-emoji (leaves lark-emoji-kit and Info.plist untouched)
-python3 tools/install.py --uninstall
 ```
 
-### Auto-Updates & One-Command Re-Injection / 飞书更新后的自动检测与一键恢复
+健康状态应满足：`"patched": true`、`"oversized": false`（`injectedJsBytes <= 655360`）、`"codesignValid": true`、`"missingPlugins": []`。
 
-When Lark Desktop auto-updates (or after a manual upgrade), it replaces `lark-api.asar` with a fresh build. Two built-in mechanisms handle this cleanly:
+### 验证飞书运行时日志
 
-1. **One-word CLI command (`lark-reinject`)**: installed automatically into `~/.local/bin/lark-reinject` (or via `python3 tools/install.py --install-cli`). Running `lark-reinject` in your authorized local terminal re-applies `lark-emoji-kit` (if present) + `lark-inline-emoji` in the right order, verifies `codesign --verify`, and restarts Lark:
-   ```bash
-   lark-reinject            # Re-apply both plugins & restart Lark
-   lark-reinject --status   # Check both plugins, watcher & codesign status
-   lark-reinject --check    # Quiet check (prints 1 line only when missing)
-   ```
-2. **macOS Auto-Update Watcher (`LaunchAgent`)**: watches `Lark.app/Contents/Info.plist` and `Versions/` (plus a 5-min fallback check). When an update wipes `lark-api.asar`, it attempts clean background re-injection automatically; if macOS TCC App Management blocks background writes, it sends **one** macOS notification per new Lark build reminding you to run `lark-reinject`:
-   ```bash
-   python3 tools/install.py --install-watcher    # Enable LaunchAgent watcher
-   python3 tools/install.py --uninstall-watcher  # Disable & remove watcher
-   ```
+重启飞书后等待约 5 秒，检查当天日志确认预加载脚本全部编译执行成功：
 
-Your favorites stay stored in Lark's `localStorage` and `~/.lark-inline-emoji/favorites.json`, and your catalogs stay in `~/.lark-inline-emoji/catalogs/`.
+```bash
+LOG="$HOME/Library/Application Support/LarkShell/sdk_storage/log/apollo_$(date +%Y.%m%d).log"
+tail -n 3000 "$LOG" | grep -a -E "lark-api-injected|RunScript|SyntaxError" | tail -n 20
+```
 
-## Testing / 开发与测试
+正常输出应全部为 `[ShellAPI]RunScriptend, result=1`，无任何 `RunScript script compile failed` 或 `SyntaxError`。
+
+### 常见问题
+
+- **提示 `Permission denied` / `Operation not permitted`**：前往「系统设置 → 隐私与安全性 → App 管理」勾选你使用的终端 App，再在**本机终端**重新执行 `lark-reinject`。
+- **更新插件前遇到飞书「提示页面异常」**：确认已升级到 `v0.2.0+` 并运行 `lark-reinject`。新版内置 `48 KiB` 内嵌预算 + `640 KiB` 硬护栏，彻底规避 Lark `704 KiB` 预加载截断问题。
+- **干净卸载**：
+  ```bash
+  python3 ~/.lark-inline-emoji/app/tools/install.py --uninstall-watcher
+  python3 ~/.lark-inline-emoji/app/tools/install.py --uninstall
+  ```
+  卸载只剥离 `/* LARK_INLINE_EMOJI_START */ ... /* LARK_INLINE_EMOJI_END */` 区块，不影响 `lark-emoji-kit` 与 `Info.plist`。
+
+---
+
+## 🧪 开发与测试 / Development
+
+```text
+├── SKILL.md                  # 标准 AI Agent Skill（安装/配库/验收/排障手册）
+├── src/inline-emoji.js       # 飞书页面内运行脚本（Portal UI + React Fiber 桥接 + 热加载）
+├── tools/
+│   ├── asar_patch.py         # 零依赖 ASAR 增量补丁器（Marker 隔离 + 640 KiB 硬护栏）
+│   ├── catalog_builder.py    # 词库归一化 + 48 KiB 精简内嵌 + live-data.json 构建器
+│   ├── install.py            # 主安装 / 卸载 / 联动重注 / CLI 生成器
+│   └── watch.py              # macOS LaunchAgent 自动更新监控与自愈
+├── examples/                 # 行内表情库与贴纸素材库 JSON 模板
+└── tests/                    # Python unittest + Node 内置测试套件
+```
+
+运行全量测试：
 
 ```bash
 npm test
-# Runs Python stdlib unittest (asar patcher, coexistence, catalog builder)
-# and Node built-in test runner (in-app logic & DOM/fiber bridge).
+# 依次执行：
+#   python3 -m unittest discover -s tests -p 'test_*.py' -v
+#   node --test tests/test_inline_emoji.mjs
 ```
 
 ## License
 
-MIT
+[MIT](LICENSE)

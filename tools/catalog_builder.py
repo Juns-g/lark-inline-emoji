@@ -18,6 +18,10 @@ SAFE_IMAGE_KEY = re.compile(r'^[A-Za-z0-9_.-]{1,256}$')
 IMAGE_ASSET_KEY = re.compile(r'^(?:v[23]_|img_)|\.(?:png|jpe?g|gif|webp)$', re.I)
 REACTION_FILENAME = re.compile(r'\.(?:png|jpe?g|gif|webp)$', re.I)
 REMOTE_CACHE_TTL_SEC = 24 * 60 * 60
+# Keep embedded base64 payload compact so combined lark-api-injected.js stays well
+# below Lark Desktop's ~704 KiB preload script buffer ceiling (0xB0000 bytes).
+# Full catalogs (including large sticker packs) are always written to live-data.json.
+MAX_EMBED_B64_BYTES = 48 * 1024
 
 
 def default_kit_home():
@@ -245,7 +249,47 @@ def load_catalogs_dir(catalogs_dir, allow_network=True):
     return sorted(by_id.values(), key=lambda c: (c['order'], c['name']))
 
 
-def build_bundle(kit_home, allow_network=True):
+def _encode_payload(payload):
+    raw = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    gz = gzip.compress(raw, compresslevel=9)
+    b64 = base64.b64encode(gz).decode('ascii')
+    return raw, gz, b64
+
+
+def select_embedded_payload(favorites, catalogs, max_embed_b64_bytes=MAX_EMBED_B64_BYTES):
+    """Select a size-bounded subset to embed inline in catalog-data.js.
+
+    Favorites are embedded first, followed by inline catalogs (prioritized over
+    large sticker-image catalogs) as long as the gzip+base64 blob stays within
+    max_embed_b64_bytes. Oversized catalogs still load from live-data.json.
+    """
+    chosen = []
+    # Prioritize inline catalogs first (small, directly insertable), then order/name
+    prioritized = sorted(
+        catalogs,
+        key=lambda c: (0 if c.get('kind') == 'inline' else 1, c.get('order', 100), c.get('name', '')),
+    )
+    best_payload = {'v': 1, 'favorites': favorites, 'catalogs': []}
+    _, best_gz, best_b64 = _encode_payload(best_payload)
+    if len(best_b64) > max_embed_b64_bytes:
+        # Even favorites alone exceed budget: omit embedded blob and rely on live-data.json
+        return [], b'', ''
+    for cat in prioritized:
+        cand_cats = chosen + [cat]
+        cand_payload = {'v': 1, 'favorites': favorites, 'catalogs': cand_cats}
+        _, cand_gz, cand_b64 = _encode_payload(cand_payload)
+        if len(cand_b64) <= max_embed_b64_bytes:
+            chosen = cand_cats
+            best_gz = cand_gz
+            best_b64 = cand_b64
+    chosen_ids = {c['id'] for c in chosen}
+    ordered_chosen = [c for c in catalogs if c['id'] in chosen_ids]
+    if ordered_chosen != chosen:
+        _, best_gz, best_b64 = _encode_payload({'v': 1, 'favorites': favorites, 'catalogs': ordered_chosen})
+    return ordered_chosen, best_gz, best_b64
+
+
+def build_bundle(kit_home, allow_network=True, max_embed_b64_bytes=MAX_EMBED_B64_BYTES):
     catalogs_dir = os.path.join(kit_home, 'catalogs')
     catalogs = load_catalogs_dir(catalogs_dir, allow_network=allow_network)
     favorites = load_favorites_seed(kit_home)
@@ -254,10 +298,12 @@ def build_bundle(kit_home, allow_network=True):
         'favorites': favorites,
         'catalogs': catalogs,
     }
-    raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    gz_bytes = gzip.compress(raw_bytes, compresslevel=9)
-    b64 = base64.b64encode(gz_bytes).decode('ascii')
+    raw_bytes, gz_bytes, _ = _encode_payload(payload)
     digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
+
+    embedded_catalogs, embedded_gz, embedded_b64 = select_embedded_payload(
+        favorites, catalogs, max_embed_b64_bytes=max_embed_b64_bytes
+    )
 
     os.makedirs(os.path.join(kit_home, 'build'), exist_ok=True)
     live_json = os.path.join(kit_home, 'live-data.json')
@@ -271,11 +317,12 @@ def build_bundle(kit_home, allow_network=True):
     js_path = os.path.join(kit_home, 'build', 'catalog-data.js')
     live_json_url = 'file://' + urllib.parse.quote(live_json)
     live_stamp_url = 'file://' + urllib.parse.quote(live_stamp)
-    js_content = (
-        'window.__LARK_INLINE_EMOJI_DATA_GZ__=' + json.dumps(b64) + ';\n'
-        'window.__LARK_INLINE_EMOJI_LIVE_URL__=' + json.dumps(live_json_url) + ';\n'
-        'window.__LARK_INLINE_EMOJI_STAMP_URL__=' + json.dumps(live_stamp_url) + ';\n'
-    )
+    lines = []
+    if embedded_b64:
+        lines.append('window.__LARK_INLINE_EMOJI_DATA_GZ__=' + json.dumps(embedded_b64) + ';')
+    lines.append('window.__LARK_INLINE_EMOJI_LIVE_URL__=' + json.dumps(live_json_url) + ';')
+    lines.append('window.__LARK_INLINE_EMOJI_STAMP_URL__=' + json.dumps(live_stamp_url) + ';')
+    js_content = '\n'.join(lines) + '\n'
     with open(js_path, 'w', encoding='utf-8') as f:
         f.write(js_content)
 
@@ -285,8 +332,11 @@ def build_bundle(kit_home, allow_network=True):
         'liveStamp': live_stamp,
         'favoritesCount': len(favorites),
         'catalogs': [{'id': c['id'], 'name': c['name'], 'kind': c['kind'], 'count': len(c['items'])} for c in catalogs],
+        'embeddedCatalogs': [c['id'] for c in embedded_catalogs],
         'rawBytes': len(raw_bytes),
         'gzBytes': len(gz_bytes),
+        'embeddedGzBytes': len(embedded_gz),
+        'embeddedB64Bytes': len(embedded_b64),
         'digest': digest,
     }
 
