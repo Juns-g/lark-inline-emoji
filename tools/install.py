@@ -4,15 +4,19 @@
 Usage:
   python3 tools/install.py                         # Install/update plugin into Lark.app
   python3 tools/install.py --reapply-all           # Re-apply lark-emoji-kit (if present), then install lark-inline-emoji
+  python3 tools/install.py --install-cli           # Install ~/.local/bin/lark-reinject helper command
+  python3 tools/install.py --install-watcher       # Install macOS LaunchAgent to detect Lark auto-updates
+  python3 tools/install.py --uninstall-watcher     # Remove the auto-update LaunchAgent
   python3 tools/install.py --add-catalog path.json # Copy a local catalog JSON into ~/.lark-inline-emoji/catalogs/ & rebuild
   python3 tools/install.py --import-favorites f.json # Copy seed favorites JSON into ~/.lark-inline-emoji/favorites.json
-  python3 tools/install.py --status                # Show installation & codesign status
+  python3 tools/install.py --status                # Show installation, coexistence & codesign status
   python3 tools/install.py --uninstall             # Remove only lark-inline-emoji (preserves other plugins)
 """
 import argparse
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -22,6 +26,7 @@ sys.path.insert(0, SCRIPT_DIR)
 
 import asar_patch
 import catalog_builder
+import watch
 
 
 def restart_lark(app):
@@ -32,6 +37,58 @@ def restart_lark(app):
     subprocess.run(['open', '-a', app], check=False)
 
 
+def sync_app_files(kit_home):
+    app_dir = os.path.join(kit_home, 'app')
+    os.makedirs(os.path.join(app_dir, 'src'), exist_ok=True)
+    os.makedirs(os.path.join(app_dir, 'tools'), exist_ok=True)
+    feature_src = os.path.join(REPO_ROOT, 'src', 'inline-emoji.js')
+    shutil.copyfile(feature_src, os.path.join(app_dir, 'src', 'inline-emoji.js'))
+    for tool_name in ('asar_patch.py', 'catalog_builder.py', 'install.py', 'watch.py'):
+        src = os.path.join(SCRIPT_DIR, tool_name)
+        dst = os.path.join(app_dir, 'tools', tool_name)
+        shutil.copyfile(src, dst)
+        os.chmod(dst, 0o755)
+    return feature_src
+
+
+def install_cli_wrapper(kit_home, bin_dir=None):
+    target_dir = os.path.expanduser(bin_dir or '~/.local/bin')
+    os.makedirs(target_dir, exist_ok=True)
+    wrapper = os.path.join(target_dir, 'lark-reinject')
+    install_entry = os.path.join(kit_home, 'app', 'tools', 'install.py')
+    watch_entry = os.path.join(kit_home, 'app', 'tools', 'watch.py')
+    script = (
+        '#!/usr/bin/env bash\n'
+        'set -euo pipefail\n'
+        'PY="${PYTHON3:-/usr/bin/python3}"\n'
+        'if [ ! -x "$PY" ]; then PY="$(command -v python3)"; fi\n'
+        'case "${1:-}" in\n'
+        '  --status|status)\n'
+        '    exec "$PY" %s --status\n'
+        '    ;;\n'
+        '  --check|check)\n'
+        '    exec "$PY" %s --check-quiet\n'
+        '    ;;\n'
+        '  --uninstall|uninstall)\n'
+        '    shift\n'
+        '    exec "$PY" %s --uninstall "$@"\n'
+        '    ;;\n'
+        '  *)\n'
+        '    exec "$PY" %s --reapply-all --no-network "$@"\n'
+        '    ;;\n'
+        'esac\n'
+    ) % (
+        json.dumps(install_entry),
+        json.dumps(watch_entry),
+        json.dumps(install_entry),
+        json.dumps(install_entry),
+    )
+    with open(wrapper, 'w', encoding='utf-8') as f:
+        f.write(script)
+    os.chmod(wrapper, os.stat(wrapper).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return wrapper
+
+
 def main():
     ap = argparse.ArgumentParser(description='Install or manage lark-inline-emoji for Lark/Feishu Desktop.')
     ap.add_argument('--app', default='/Applications/Lark.app', help='Path to Lark.app (default: /Applications/Lark.app)')
@@ -39,10 +96,13 @@ def main():
     ap.add_argument('--add-catalog', action='append', default=[], help='Copy a catalog JSON file into <kit-home>/catalogs/')
     ap.add_argument('--import-favorites', default=None, help='Copy a favorites JSON file to <kit-home>/favorites.json')
     ap.add_argument('--reapply-all', action='store_true', help='If ~/.lark-emoji-kit is installed, re-apply it first so both plugins coexist cleanly')
+    ap.add_argument('--install-cli', action='store_true', help='Install ~/.local/bin/lark-reinject helper command only')
+    ap.add_argument('--install-watcher', action='store_true', help='Install & enable macOS LaunchAgent auto-update watcher')
+    ap.add_argument('--uninstall-watcher', action='store_true', help='Disable & remove macOS LaunchAgent auto-update watcher')
     ap.add_argument('--no-network', action='store_true', help='Do not fetch remoteUrl catalogs during build (use local cache only)')
     ap.add_argument('--no-restart', action='store_true', help='Do not restart Lark Desktop after patching')
     ap.add_argument('--dry-run', action='store_true', help='Build payload and verify asar without writing to Lark.app')
-    ap.add_argument('--status', action='store_true', help='Print current installation & signature status')
+    ap.add_argument('--status', action='store_true', help='Print current installation, watcher & signature status')
     ap.add_argument('--uninstall', action='store_true', help='Remove lark-inline-emoji from Lark.app (preserves other plugins)')
     args = ap.parse_args()
 
@@ -54,7 +114,15 @@ def main():
         status = asar_patch.inspect_status(args.app, kit_home=kit_home)
         status['kitHome'] = kit_home
         status['catalogFiles'] = sorted(f for f in os.listdir(catalogs_dir) if f.endswith('.json'))
+        status['expectedPlugins'] = watch.expected_plugins()
+        status['missingPlugins'] = watch.missing_plugins(status, status['expectedPlugins'])
+        status['watcherInstalled'] = os.path.isfile(watch.PLIST_PATH)
+        status['cliInstalled'] = os.path.isfile(os.path.expanduser('~/.local/bin/lark-reinject'))
         print(json.dumps(status, ensure_ascii=False, indent=2))
+        return
+
+    if args.uninstall_watcher:
+        print(json.dumps(watch.uninstall_watcher(), ensure_ascii=False, indent=2))
         return
 
     if args.uninstall:
@@ -62,6 +130,21 @@ def main():
         print('Uninstalled:', json.dumps(res, ensure_ascii=False))
         if not args.dry_run and not args.no_restart and res.get('removed'):
             restart_lark(args.app)
+        return
+
+    feature_src = sync_app_files(kit_home)
+
+    if args.install_cli:
+        wrapper = install_cli_wrapper(kit_home)
+        print('Installed CLI helper:', wrapper)
+        if not args.install_watcher:
+            return
+
+    if args.install_watcher:
+        wrapper = install_cli_wrapper(kit_home)
+        wres = watch.install_watcher(args.app, kit_home)
+        print('Installed CLI helper:', wrapper)
+        print('Installed auto-update watcher:', json.dumps(wres, ensure_ascii=False))
         return
 
     # Import optional user catalogs & favorites into kit_home (outside git repo)
@@ -80,15 +163,6 @@ def main():
         dst_fav = os.path.join(kit_home, 'favorites.json')
         shutil.copyfile(src_fav, dst_fav)
         print('Imported favorites seed:', dst_fav)
-
-    # Sync plugin source to kit_home so users can re-run from anywhere
-    app_dir = os.path.join(kit_home, 'app')
-    os.makedirs(os.path.join(app_dir, 'src'), exist_ok=True)
-    os.makedirs(os.path.join(app_dir, 'tools'), exist_ok=True)
-    feature_src = os.path.join(REPO_ROOT, 'src', 'inline-emoji.js')
-    shutil.copyfile(feature_src, os.path.join(app_dir, 'src', 'inline-emoji.js'))
-    for tool_name in ('asar_patch.py', 'catalog_builder.py', 'install.py'):
-        shutil.copyfile(os.path.join(SCRIPT_DIR, tool_name), os.path.join(app_dir, 'tools', tool_name))
 
     # Build catalog + favorites gzip bundle
     bundle = catalog_builder.build_bundle(kit_home, allow_network=not args.no_network)
@@ -110,7 +184,11 @@ def main():
             print('Re-applying lark-emoji-kit first for clean coexistence...')
             res = subprocess.run([sys.executable, lek_patch, '--app', args.app], check=False)
             if res.returncode != 0:
-                print('Warning: lark-emoji-kit patch exited with code %d; continuing with lark-inline-emoji' % res.returncode)
+                raise SystemExit(
+                    'lark-emoji-kit re-injection failed (exit %d). Aborting before patching lark-inline-emoji.\n'
+                    'Ensure this command is run in a local macOS terminal granted App Management permission in:\n'
+                    '  System Settings -> Privacy & Security -> App Management' % res.returncode
+                )
 
     result = asar_patch.patch_asar(
         args.app,
@@ -121,6 +199,7 @@ def main():
     )
     print('Patched Lark Desktop:', json.dumps(result, ensure_ascii=False))
     if not args.dry_run:
+        install_cli_wrapper(kit_home)
         valid = asar_patch.codesign_ok(args.app)
         print('codesign --verify:', 'OK' if valid else ('UNKNOWN' if valid is None else 'FAILED'))
         if not args.no_restart:

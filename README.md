@@ -59,13 +59,21 @@ python3 tools/install.py --status
 python3 tools/install.py --uninstall
 ```
 
-### After Lark Auto-Updates / 飞书自动更新后恢复
+### Auto-Updates & One-Command Re-Injection / 飞书更新后的自动检测与一键恢复
 
-When Lark Desktop auto-updates, it replaces `lark-api.asar` with a fresh build. Re-run:
+When Lark Desktop auto-updates (or after a manual upgrade), it replaces `lark-api.asar` with a fresh build. Two built-in mechanisms handle this cleanly:
 
-```bash
-python3 ~/.lark-inline-emoji/app/tools/install.py --reapply-all
-```
+1. **One-word CLI command (`lark-reinject`)**: installed automatically into `~/.local/bin/lark-reinject` (or via `python3 tools/install.py --install-cli`). Running `lark-reinject` in your authorized local terminal re-applies `lark-emoji-kit` (if present) + `lark-inline-emoji` in the right order, verifies `codesign --verify`, and restarts Lark:
+   ```bash
+   lark-reinject            # Re-apply both plugins & restart Lark
+   lark-reinject --status   # Check both plugins, watcher & codesign status
+   lark-reinject --check    # Quiet check (prints 1 line only when missing)
+   ```
+2. **macOS Auto-Update Watcher (`LaunchAgent`)**: watches `Lark.app/Contents/Info.plist` and `Versions/` (plus a 5-min fallback check). When an update wipes `lark-api.asar`, it attempts clean background re-injection automatically; if macOS TCC App Management blocks background writes, it sends **one** macOS notification per new Lark build reminding you to run `lark-reinject`:
+   ```bash
+   python3 tools/install.py --install-watcher    # Enable LaunchAgent watcher
+   python3 tools/install.py --uninstall-watcher  # Disable & remove watcher
+   ```
 
 Your favorites stay stored in Lark's `localStorage` and `~/.lark-inline-emoji/favorites.json`, and your catalogs stay in `~/.lark-inline-emoji/catalogs/`.
 

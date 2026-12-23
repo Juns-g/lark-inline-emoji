@@ -179,3 +179,56 @@ class AsarPatchTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class WatcherAndCliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='lie-watch-test-')
+        self.kit_home = os.path.join(self.tmp, 'kit')
+        os.makedirs(self.kit_home, exist_ok=True)
+        self.feature_js = os.path.join(ROOT, 'src', 'inline-emoji.js')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_watcher_detects_missing_plugins_and_dedupes_notification(self):
+        import watch
+        app, _ = make_fake_lark_app(self.tmp, b'console.log("fresh-update");\n')
+        fake_lek = os.path.join(self.tmp, 'fake-lek')
+        os.makedirs(os.path.join(fake_lek, 'app/tools'), exist_ok=True)
+        with open(os.path.join(fake_lek, 'app/tools/patch.py'), 'w', encoding='utf-8') as f:
+            f.write('# fake\n')
+
+        # First check with auto_reinject=False detects BOTH missing plugins and notifies once
+        r1 = watch.check_and_recover(app, self.kit_home, lek_home=fake_lek, notify=True, auto_reinject=False)
+        self.assertFalse(r1['ok'])
+        self.assertEqual(r1['missing'], ['lark-emoji-kit', 'lark-inline-emoji'])
+        self.assertTrue(r1['notified'])
+
+        # Second check on the SAME Lark build does NOT spam notifications
+        r2 = watch.check_and_recover(app, self.kit_home, lek_home=fake_lek, notify=True, auto_reinject=False)
+        self.assertFalse(r2['ok'])
+        self.assertFalse(r2['notified'])
+
+        # After patching, watcher reports ok=True and clears notification state
+        asar_patch.patch_asar(app, self.feature_js, kit_home=self.kit_home)
+        r3 = watch.check_and_recover(app, self.kit_home, lek_home=os.path.join(self.tmp, 'no-lek'), notify=False, auto_reinject=False)
+        self.assertTrue(r3['ok'])
+        self.assertEqual(r3['missing'], [])
+
+    def test_watcher_plist_structure_and_cli_wrapper(self):
+        import install
+        import watch
+        plist = watch.build_launch_agent_plist('/Applications/Lark.app', self.kit_home, python_exe='/usr/bin/python3')
+        self.assertEqual(plist['Label'], watch.WATCHER_LABEL)
+        self.assertEqual(plist['StartInterval'], 300)
+        self.assertEqual(len(plist['WatchPaths']), 2)
+
+        bin_dir = os.path.join(self.tmp, 'bin')
+        wrapper = install.install_cli_wrapper(self.kit_home, bin_dir=bin_dir)
+        self.assertTrue(os.path.isfile(wrapper))
+        self.assertTrue(os.access(wrapper, os.X_OK))
+        with open(wrapper, 'r', encoding='utf-8') as f:
+            body = f.read()
+        self.assertIn('--reapply-all', body)
+        self.assertIn('--check-quiet', body)
