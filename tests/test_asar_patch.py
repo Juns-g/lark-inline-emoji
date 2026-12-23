@@ -232,3 +232,11 @@ class WatcherAndCliTests(unittest.TestCase):
             body = f.read()
         self.assertIn('--reapply-all', body)
         self.assertIn('--check-quiet', body)
+
+    def test_copy_if_distinct_handles_in_place_install_run(self):
+        import install
+        f = os.path.join(self.tmp, 'same.txt')
+        with open(f, 'w', encoding='utf-8') as fp:
+            fp.write('ok')
+        # Must not raise shutil.SameFileError when running from kit_home/app
+        install._copy_if_distinct(f, f)

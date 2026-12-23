@@ -37,16 +37,21 @@ def restart_lark(app):
     subprocess.run(['open', '-a', app], check=False)
 
 
+def _copy_if_distinct(src, dst):
+    if os.path.realpath(src) != os.path.realpath(dst):
+        shutil.copyfile(src, dst)
+
+
 def sync_app_files(kit_home):
     app_dir = os.path.join(kit_home, 'app')
     os.makedirs(os.path.join(app_dir, 'src'), exist_ok=True)
     os.makedirs(os.path.join(app_dir, 'tools'), exist_ok=True)
     feature_src = os.path.join(REPO_ROOT, 'src', 'inline-emoji.js')
-    shutil.copyfile(feature_src, os.path.join(app_dir, 'src', 'inline-emoji.js'))
+    _copy_if_distinct(feature_src, os.path.join(app_dir, 'src', 'inline-emoji.js'))
     for tool_name in ('asar_patch.py', 'catalog_builder.py', 'install.py', 'watch.py'):
         src = os.path.join(SCRIPT_DIR, tool_name)
         dst = os.path.join(app_dir, 'tools', tool_name)
-        shutil.copyfile(src, dst)
+        _copy_if_distinct(src, dst)
         os.chmod(dst, 0o755)
     return feature_src
 
