@@ -7,7 +7,7 @@ import vm from 'node:vm';
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const SOURCE = fs.readFileSync(path.join(ROOT, 'src', 'inline-emoji.js'), 'utf8');
 
-function loadPluginInSandbox() {
+function loadPluginInSandbox(overrides = {}) {
   const storage = new Map();
   const listeners = new Map();
   const sandbox = {
@@ -31,13 +31,333 @@ function loadPluginInSandbox() {
       querySelectorAll: () => [],
       addEventListener: (type, fn) => listeners.set(type, fn),
     },
+    ...overrides,
     window: null,
   };
   sandbox.window = sandbox;
   sandbox.__LARK_INLINE_EMOJI_TEST__ = true;
   vm.runInNewContext(SOURCE, sandbox, { filename: 'src/inline-emoji.js' });
-  return { utils: sandbox.__LARK_INLINE_EMOJI_UTILS__, sandbox };
+  return { utils: sandbox.__LARK_INLINE_EMOJI_UTILS__, sandbox, storage };
 }
+
+const plain = (value) => JSON.parse(JSON.stringify(value));
+const inlinePack = {
+  id: 'cats', name: 'Cats', kind: 'inline',
+  groups: [{ id: 'thinking', name: 'Thinking', items: [{ key: '7000000000000000001', label: '思考猫' }] }],
+};
+
+test('smart import handles TSV, Markdown, quoted CSV, assignments and legacy keys', () => {
+  const { utils } = loadPluginInSandbox();
+  const result = plain(utils.parseEmojiImportInput([
+    '名称\tkey\timageKey', '凝视\tDULLSTARE\temoji_dullstare.png',
+    '| 名称 | Key | imageKey |', '| --- | --- | --- |', '| 思考猫 | 7000000000000000001 | v3_0000_x |',
+    'WAVE,"Hello, cat",img_wave', 'ZAP=闪电|emoji_zap.png', 'DULLSTARE v2_sticker, SMILE',
+  ].join('\n')));
+  assert.deepEqual(result, { inlineItems: [
+    { key: 'DULLSTARE', label: '凝视', imageKey: 'emoji_dullstare.png' },
+    { key: '7000000000000000001', label: '思考猫', imageKey: 'v3_0000_x' },
+    { key: 'WAVE', label: 'Hello, cat', imageKey: 'img_wave' },
+    { key: 'ZAP', label: '闪电', imageKey: 'emoji_zap.png' },
+    { key: 'SMILE', label: 'SMILE', imageKey: '' },
+  ], imageKeys: ['v2_sticker'], catalog: null });
+  assert.equal(utils.parseEmojiImportInput('label\tkey\nCAT\tWAVE').inlineItems[0].key, 'WAVE');
+  assert.equal(utils.parseEmojiImportInput('key,label\nWAVE,Cat').inlineItems[0].label, 'Cat');
+  assert.equal(utils.parseEmojiImportInput('名称 | key\n--- | ---\n凝视 | DULLSTARE').inlineItems[0].label, '凝视');
+  const legacyKeys = utils.parseEmojiImportInput('DULLSTARE,wave,emoji_cat.png');
+  assert.deepEqual(plain(legacyKeys.inlineItems.map((item) => item.key)), ['DULLSTARE', 'wave']);
+  assert.deepEqual(plain(legacyKeys.imageKeys), ['emoji_cat.png']);
+});
+
+test('JSON imports distinguish favorite exports, full catalogs and legacy sticker packs', () => {
+  const { utils } = loadPluginInSandbox();
+  const favs = utils.parseEmojiImportInput('{"items":[{"key":"WAVE","label":"Hi"},{"key":"v3_sticker"}]}');
+  assert.equal(favs.inlineItems[0].label, 'Hi');
+  assert.deepEqual(plain(favs.imageKeys), ['v3_sticker']);
+  assert.equal(favs.catalog, null);
+  assert.equal(utils.parseEmojiImportInput('[{"key":"WAVE"}]').inlineItems[0].key, 'WAVE');
+  const cat = utils.parseEmojiImportInput(JSON.stringify(inlinePack));
+  assert.equal(cat.catalog.groups[0].count, 1);
+  assert.equal(cat.inlineItems[0].key, '7000000000000000001');
+  const legacy = utils.parseEmojiImportInput(JSON.stringify({ emojiData: [{ setId: 'animals', emojis: [
+    { text: '[Cat]', imageKey: 'v2_cat' }, { text: 'Dog', imageKey: 'emoji_dog.png' },
+  ] }] }));
+  assert.deepEqual(plain(legacy.inlineItems), []);
+  assert.deepEqual(plain(legacy.imageKeys), ['v2_cat', 'emoji_dog.png']);
+  assert.equal(legacy.catalog.kind, 'sticker-image');
+  assert.equal(legacy.catalog.items[0].label, 'Cat');
+  assert.match(legacy.catalog.cdnBase, /^https:\/\//);
+  assert.match(legacy.catalog.reactionCdnBase, /^https:\/\//);
+  assert.equal(utils.parseEmojiImportInput('{"items":broken}').inlineItems.length, 0);
+});
+
+test('registry resolves relative URLs, excludes unsafe targets and wraps standalone packs', () => {
+  const { utils } = loadPluginInSandbox();
+  const url = 'https://market.example.com/v1/registry.json';
+  const result = utils.parseMarketRegistry({ v: 1, id: 'main', name: 'Main', packs: [
+    { id: 'cats', name: 'Cats', kind: 'inline', scope: 'tenant', packUrl: '../packs/cats.json', coverUrl: '../cat.png' },
+    { id: 'bad', name: 'Bad', packUrl: 'http://market.example.com/bad.json' },
+    { id: 'js', name: 'Bad', packUrl: 'javascript:alert(1)' },
+  ] }, url);
+  assert.equal(result.packs.length, 1);
+  assert.equal(result.packs[0].packUrl, 'https://market.example.com/packs/cats.json');
+  assert.equal(result.packs[0].coverUrl, 'https://market.example.com/cat.png');
+  assert.equal(result.packs[0].scope, 'tenant');
+  assert.equal(utils.resolvePackUrl('file:///private/catalog.json', url), '');
+  assert.equal(utils.resolvePackUrl('https://user:pass@market.example.com/x', url), '');
+  assert.equal(utils.parseMarketRegistry({ v: 2, packs: [] }, url), null);
+  assert.equal(utils.parseMarketRegistry(inlinePack, url).packs[0].catalog.items.length, 1);
+  const legacy = { emojiData: [{ emojis: [{ imageKey: 'emoji_cat.png' }] }] };
+  assert.equal(utils.parseMarketRegistry(legacy, url).packs[0].catalog.kind, 'sticker-image');
+  assert.equal(utils.normalizeRemoteCatalog({ ...inlinePack, groups: [], items: [['WAVE', 'Hi', '', 0]] }).items[0].key, 'WAVE');
+});
+
+const publicMarket = 'https://cdn.jsdelivr.net/gh/Juns-g/lark-inline-emoji-market@main/registry.json';
+const publicFallback = 'https://raw.githubusercontent.com/Juns-g/lark-inline-emoji-market/main/registry.json';
+const marketUrl = 'https://market.example.com/v1/registry.json';
+const packUrl = 'https://market.example.com/packs/cats.json';
+const registry = { v: 1, id: 'main', name: 'Examples', packs: [
+  { id: 'cats', name: 'Cats <b>literal</b>', description: 'Curious cats', tags: ['thinking'], kind: 'inline',
+    version: '1', count: 1, scope: 'tenant', packUrl: '../packs/cats.json' },
+] };
+
+function fakeNode(tag, attrs = {}, text = '') {
+  const classes = new Set();
+  return {
+    tagName: tag.toUpperCase(), attrs, textContent: text, children: [], events: {}, style: {}, value: '',
+    classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c) },
+    set innerHTML(value) { this.markup = value; this.children = []; },
+    setAttribute(key, value) { this.attrs[key] = value; },
+    getAttribute(key) { return this.attrs[key] ?? null; },
+    appendChild(child) { this.children.push(child); },
+    addEventListener(type, handler) { this.events[type] = handler; },
+    querySelector() { return null; },
+    setRangeText(value, start = 0, end = 0) { this.value = this.value.slice(0, start) + value + this.value.slice(end); },
+  };
+}
+
+function startPlugin(overrides = {}, template) {
+  const ctx = loadPluginInSandbox({ setTimeout: () => 0, ...overrides });
+  const doc = ctx.sandbox.document;
+  doc.createElement = (tag) => tag === 'template' && template ? template : fakeNode(tag);
+  doc.head = fakeNode('head');
+  doc.body = fakeNode('body');
+  doc.documentElement = fakeNode('html');
+  doc.getElementById = (id) => findNode(doc.body, (node) => node.id === id) || findNode(doc.head, (node) => node.id === id);
+  ctx.sandbox.__LARK_INLINE_EMOJI_START__();
+  const api = ctx.sandbox.__LARK_INLINE_EMOJI__;
+  api.open();
+  return { ...ctx, api, panel: doc.body.children[0].children[1], toast: doc.body.children[0].children[3] };
+}
+
+function findNode(root, match) {
+  if (match(root)) return root;
+  for (const child of root.children) {
+    const found = findNode(child, match);
+    if (found) return found;
+  }
+}
+
+const event = { preventDefault() {}, stopPropagation() {} };
+const button = (panel, label) => findNode(panel, (node) => node.tagName === 'BUTTON' && node.textContent === label);
+const click = (panel, label) => button(panel, label).events.click(event);
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const response = (url, data) => ({ ok: true, url, text: async () => JSON.stringify(data) });
+
+test('clipboard HTML extracts all supported attributes and safely imports lines via the textarea', () => {
+  const attrs = ['data-lark-emoji-key', 'data-emotion-key', 'data-emoji-key', 'data-emoji', 'data-emotion'];
+  const html = attrs.map((attr, i) => `<img ${attr}="KEY${i}" alt="[Label ${i}]">`).join('');
+  const fixture = attrs.map((attr, i) => fakeNode('img', { [attr]: 'KEY' + i, alt: '[Label ' + i + ']' }));
+  fixture[0].attrs.src = 'native-resource://sdk/image?key=v3_cat#ignore';
+  fixture[1].attrs.src = 'https://cdn.example.com/emoji_dog.png?v=1';
+  fixture[2].attrs['aria-label'] = '[More | info]';
+  fixture.push(fakeNode('span', { 'data-emoji': 'KEY0' }, '[duplicate]'));
+  fixture.push(fakeNode('img', { 'data-emotion': 'v3_sticker' }));
+  const template = fakeNode('template');
+  template.content = { querySelectorAll(selector) {
+    assert.equal(selector, attrs.map((attr) => `[${attr}]`).join(','));
+    assert.equal(template.markup, html);
+    return fixture;
+  } };
+  const { panel, api, utils } = startPlugin({}, template);
+  assert.deepEqual(plain(utils.parseEmojiImportInput(html).inlineItems.map((item) => item.key)), ['KEY0', 'KEY1', 'KEY2', 'KEY3', 'KEY4']);
+  click(panel, '+ 导入');
+  const area = findNode(panel, (n) => n.tagName === 'TEXTAREA');
+  area.events.paste({ ...event, clipboardData: { getData(type) { assert.equal(type, 'text/html'); return html; } } });
+  assert.match(area.value, /KEY0="Label 0"\|v3_cat\nKEY1="Label 1"\|emoji_dog\.png/);
+  assert.ok(findNode(panel, (node) => node.textContent.includes('已从剪贴板文档识别 5 个')));
+  findNode(panel, (node) => node.tagName === 'FORM').events.submit(event);
+  assert.equal(api.state.favorites.length, 5);
+  assert.equal(api.state.favorites[2].label, 'More | info');
+});
+
+test('market browse uses public fallback, refresh and lazy preview; sends before install and restores installed packs offline', async () => {
+  const requests = [];
+  const commands = [];
+  const shared = new Map([['lark_inline_emoji_markets_v1', JSON.stringify([{ url: marketUrl, name: 'Custom name' }])]]);
+  const localStorage = { getItem: (k) => shared.get(k), setItem: (k, v) => shared.set(k, v), removeItem: (k) => shared.delete(k) };
+  const ctx = startPlugin({ localStorage, __LARK_INLINE_EMOJI_MARKETS__: [{ url: marketUrl }, { url: 'http://market.example.com/unsafe' }],
+    fetch: async (url, options) => {
+      requests.push([url, options.cache]);
+      assert.equal(options.credentials, 'omit');
+      assert.equal(options.redirect, 'follow');
+      if (url === publicMarket) throw new TypeError('Failed to fetch');
+      if (url === publicFallback) return response(url, { v: 1, id: 'public', name: 'Public', packs: [] });
+      return response(url, url === packUrl ? inlinePack : registry);
+    } });
+  const { api, panel } = ctx;
+  assert.equal(requests.length, 0);
+  assert.equal(api.state.markets.length, 2);
+  assert.equal(api.state.markets[1].name, 'Custom name');
+  click(panel, '市场');
+  await flush();
+  assert.deepEqual(requests.map(([url]) => url).sort(), [publicMarket, publicFallback, marketUrl].sort());
+  click(panel, '刷新');
+  await flush();
+  assert.ok(requests.some(([url, cache]) => url === marketUrl && cache === 'reload'));
+  const search = findNode(panel, (node) => node.className === 'lie-search');
+  search.value = 'thinking';
+  search.events.input();
+  assert.ok(findNode(panel, (node) => node.textContent === registry.packs[0].name && !node.markup));
+  click(panel, '预览/发送');
+  assert.ok(findNode(panel, (node) => node.textContent === '正在加载词库…'));
+  await flush();
+  api.state.lastEditor = { execCommand: (...args) => commands.push(args) };
+  findNode(panel, (node) => node.className === 'lie-pick').events.click(event);
+  assert.deepEqual(plain(commands), [['emoji', { text: '[思考猫]', key: '7000000000000000001', larkEmojiKey: '7000000000000000001' }]]);
+  assert.equal(api.state.catalogs.length, 0);
+  click(panel, '☆');
+  assert.equal(api.state.favorites.length, 1);
+  await click(panel, '安装');
+  assert.equal(api.state.catalogs[0]._marketInstalled, true);
+  api.applyBundleData({ markets: [], catalogs: [
+    { id: 'cats', name: 'Local wins', items: [['LOCAL', 'Local', '', 0]] },
+  ] }, 'live:1', true);
+  assert.equal(api.state.catalogs.length, 1);
+  assert.equal(api.state.catalogs[0].name, 'Local wins');
+  api.applyBundleData({ catalogs: [] }, 'live:2', true);
+  click(panel, '← 返回市场');
+  click(panel, '预览/发送');
+  await flush();
+  assert.equal(requests.filter(([url]) => url === packUrl).length, 1);
+  const offline = startPlugin({ localStorage, fetch: () => { assert.fail('offline cache should avoid fetch'); } });
+  await flush();
+  assert.equal(offline.api.state.catalogs[0]._marketInstalled, true);
+  click(offline.panel, '市场');
+  await flush();
+  await click(offline.panel, '已装');
+  assert.equal(offline.api.state.catalogs.length, 0);
+});
+
+test('subscription validates HTTPS, rejects non-JSON and CORS errors, and saves/removes direct packs without restart', async () => {
+  const visited = [];
+  const copied = [];
+  const { api, panel, toast, storage } = startPlugin({ navigator: { clipboard: { writeText: async (url) => copied.push(url) } },
+    fetch: async (url) => {
+      visited.push(url);
+      if (url.endsWith('/blocked')) throw new TypeError('CORS');
+      if (url.endsWith('/script')) return { ok: true, url, text: async () => 'window.codeWasExecuted = true' };
+      if (url === publicMarket) return response(url, { v: 1, id: 'empty', name: 'Empty', packs: [] });
+      return response(url, inlinePack);
+    } });
+  click(panel, '市场');
+  await flush();
+  click(panel, '+ 订阅链接');
+  async function subscribe(url) {
+    const field = findNode(panel, (node) => node.getAttribute('aria-label') === '市场或词库链接');
+    field.value = url;
+    field.events.input();
+    await findNode(panel, (node) => node.tagName === 'FORM').events.submit(event);
+  }
+  await subscribe('http://market.example.com/catalog');
+  assert.match(toast.textContent, /HTTPS/);
+  assert.equal(visited.length, 1);
+  await subscribe('https://market.example.com/script');
+  assert.match(toast.textContent, /JSON/);
+  await subscribe('https://market.example.com/blocked');
+  assert.match(toast.textContent, /CORS/);
+  assert.equal(storage.has('lark_inline_emoji_markets_v1'), false);
+  await subscribe(packUrl);
+  assert.equal(api.state.activeMarket, packUrl);
+  assert.deepEqual(JSON.parse(storage.get('lark_inline_emoji_markets_v1')), [{ url: packUrl, name: 'Cats' }]);
+  click(panel, '预览/发送');
+  await flush();
+  assert.equal(visited.filter((url) => url === packUrl).length, 1);
+  click(panel, '← 返回市场');
+  await findNode(panel, (node) => node.getAttribute('aria-label') === '复制 Cats 链接').events.click(event);
+  assert.deepEqual(copied, [packUrl]);
+  findNode(panel, (node) => node.getAttribute('aria-label') === '移除 Cats').events.click(event);
+  assert.equal(api.state.markets.length, 1);
+  assert.deepEqual(JSON.parse(storage.get('lark_inline_emoji_markets_v1')), []);
+});
+
+test('IndexedDB stores registries, packs and local imports; blocked storage falls back to memory', async () => {
+  const stores = new Map();
+  const db = {
+    createObjectStore: (name) => stores.set(name, new Map()),
+    transaction(name) {
+      const data = stores.get(name);
+      function request(result) { queueMicrotask(() => tx.oncomplete()); return { result }; }
+      const tx = { objectStore: () => ({ get: (key) => request(data.get(key)), put: (value, key) => { data.set(key, value); return request(key); } }) };
+      return tx;
+    },
+  };
+  const indexedDB = { open(name, version) {
+    assert.equal(name, 'lark-inline-emoji-cache-v1');
+    assert.equal(version, 1);
+    const req = { result: db };
+    queueMicrotask(() => { if (!stores.size) req.onupgradeneeded(); req.onsuccess(); });
+    return req;
+  } };
+  const unavailable = { getItem() { throw new Error('blocked'); }, setItem() { throw new Error('blocked'); } };
+  const ctx = startPlugin({ indexedDB, localStorage: unavailable, __LARK_INLINE_EMOJI_MARKETS__: [{ url: marketUrl }],
+    fetch: async (url) => response(url, url === packUrl ? inlinePack : url === marketUrl ? registry : { v: 1, id: 'empty', name: 'Empty', packs: [] }) });
+  click(ctx.panel, '市场');
+  await flush();
+  await click(ctx.panel, '安装');
+  assert.equal(stores.get('packs').size, 3);
+  assert.equal(stores.get('installed').get('catalogs')[0]._marketInstalled, true);
+  const reopened = startPlugin({ indexedDB, localStorage: unavailable });
+  await flush();
+  assert.equal(reopened.api.state.catalogs[0].id, 'cats');
+  const memory = startPlugin({ localStorage: unavailable, indexedDB: { open() { throw new Error('blocked'); } } });
+  click(memory.panel, '+ 导入');
+  const area = findNode(memory.panel, (node) => node.tagName === 'TEXTAREA');
+  area.value = JSON.stringify(inlinePack);
+  area.events.input();
+  await click(memory.panel, '导入为本地词库');
+  assert.equal(memory.api.state.catalogs[0]._marketInstalled, false);
+  assert.equal(memory.api.state.view, 'catalog');
+  await click(memory.panel, '卸载词库');
+  assert.equal(memory.api.state.catalogs.length, 0);
+});
+
+test('legacy sticker preview keeps the four-column grid and copies PNG without installing', async () => {
+  const url = 'https://market.example.com/stickers.json';
+  const json = { emojiData: [{ setId: 'cats', emojis: [{ text: 'Cat', imageKey: 'v2_cat' }] },
+    { setId: 'dogs', emojis: [{ text: 'Dog', imageKey: 'emoji_dog.png' }] }],
+    cdnBase: 'https://cdn.example.com/stickers/', reactionCdnBase: 'https://cdn.example.com/reactions/' };
+  const png = { type: 'image/png' };
+  const clipboard = [];
+  const ctx = startPlugin({ __LARK_INLINE_EMOJI_MARKETS__: [{ url }],
+    ClipboardItem: function (items) { this.items = items; },
+    navigator: { clipboard: { write: async (items) => clipboard.push(...items) } },
+    fetch: async (input) => {
+      if (input === url) return response(input, json);
+      if (input === publicMarket) return response(input, { v: 1, id: 'empty', name: 'Empty', packs: [] });
+      assert.equal(input, 'https://cdn.example.com/reactions/emoji_dog.png');
+      return { ok: true, blob: async () => png };
+    } });
+  click(ctx.panel, '市场');
+  await flush();
+  click(ctx.panel, '预览/发送');
+  await flush();
+  assert.ok(findNode(ctx.panel, (node) => node.className === 'lie-grid lie-grid--stickers'));
+  click(ctx.panel, 'Dog');
+  findNode(ctx.panel, (node) => node.className === 'lie-sticker').events.click(event);
+  await flush();
+  assert.equal(clipboard[0].items['image/png'], png);
+  assert.equal(ctx.api.state.catalogs.length, 0);
+});
 
 test('parseKeysInput separates inline keys (with optional =label) from v2/v3/img sticker keys', () => {
   const { utils } = loadPluginInSandbox();
@@ -148,7 +468,7 @@ test('live bundle data takes precedence over late embedded bundle without clobbe
 
   win.__LARK_INLINE_EMOJI_START__();
   const api = win.__LARK_INLINE_EMOJI__;
-  assert.equal(api.version, '0.2.1');
+  assert.equal(api.version, '0.3.0');
   assert.equal(typeof api.open, 'function');
   assert.equal(typeof api.close, 'function');
   assert.equal(typeof api.insertInlineEmoji, 'function');

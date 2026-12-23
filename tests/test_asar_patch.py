@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -13,6 +14,7 @@ sys.path.insert(0, os.path.join(ROOT, 'tools'))
 
 import asar_patch
 import catalog_builder
+import market_builder
 
 
 def make_fake_lark_app(base_dir, initial_js=b'console.log("pristine");\n'):
@@ -193,6 +195,109 @@ class WatcherAndCliTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def run_installer(self, *args):
+        return subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'install.py'),
+                               '--kit-home', self.kit_home, *args], capture_output=True, text=True, check=True)
+
+    def test_market_cli_validates_deduplicates_and_updates_live_data_without_patching(self):
+        home = Path(self.kit_home)
+        url = 'https://market.example.com/registry.json'
+        self.assertEqual(json.loads(self.run_installer('--list-markets').stdout), [])
+        self.assertFalse((home / 'live-data.json').exists())
+        (home / 'markets.json').write_text(json.dumps([{'url': url, 'name': 'Example'}, {'url': 'http://market.example.com/'}]))
+        self.assertEqual(json.loads(self.run_installer('--add-market', url.replace('.com', '.com:443')).stdout),
+                         [{'url': url, 'name': 'Example'}])
+        self.assertEqual(json.loads((home / 'live-data.json').read_text())['markets'], [{'url': url, 'name': 'Example'}])
+        self.assertIn('window.__LARK_INLINE_EMOJI_MARKETS__=[{"url":"' + url, (home / 'build/catalog-data.js').read_text())
+        stamp = (home / 'live-data.stamp').read_text()
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            self.run_installer('--add-market', 'https://example:secret@market.example.com/registry.json')
+        self.assertIn('valid HTTPS URLs', failure.exception.stderr)
+        self.assertEqual((home / 'live-data.stamp').read_text(), stamp)
+        self.assertEqual(json.loads(self.run_installer('--remove-market', url, '--list-markets').stdout), [])
+        self.assertEqual(json.loads((home / 'live-data.json').read_text())['markets'], [])
+        self.assertNotEqual((home / 'live-data.stamp').read_text(), stamp)
+
+    def test_installer_imports_exported_tables_and_syncs_static_builder(self):
+        app, _ = make_fake_lark_app(self.tmp)
+        base = Path(self.tmp)
+        files = {
+            'sample.tsv': '名称\tkey\timageKey\n凝视\tDULLSTARE\temoji_dullstare.png\n',
+            'sample-csv.csv': 'key,label,imageKey\nWAVE,"Hi, Cat",v3_cat\n',
+            'sample-md.md': '| 思考猫 | 7000000000000000001 | img_cat |\n| --- | --- | --- |\n',
+        }
+        args = ['--app', app, '--no-network', '--dry-run']
+        for name, content in files.items():
+            (base / name).write_text(content, encoding='utf-8-sig')
+            args += ['--add-catalog', str(base / name)]
+        self.run_installer(*args)
+        home = Path(self.kit_home)
+        cats = json.loads((home / 'live-data.json').read_text())['catalogs']
+        self.assertEqual({cat['id']: cat['items'] for cat in cats}, {
+            'sample': [['DULLSTARE', '凝视', 'emoji_dullstare.png', 0]],
+            'sample-csv': [['WAVE', 'Hi, Cat', 'v3_cat', 0]],
+            'sample-md': [['7000000000000000001', '思考猫', 'img_cat', 0]],
+        })
+        self.assertTrue((home / 'app/tools/market_builder.py').is_file())
+
+    def test_static_market_shards_preserve_groups_reindex_and_use_cached_legacy_data(self):
+        base = Path(self.tmp)
+        inputs = base / 'input'
+        inputs.mkdir()
+        output = base / 'out'
+        inline = {'id': 'cats', 'name': 'Cats', 'kind': 'inline', 'tags': ['cute'], 'description': 'Example',
+                  'coverUrl': 'https://cdn.example.com/cat.png', 'groups': [
+                      {'id': group, 'name': group, 'items': [{'key': group + str(i)} for i in range(count)]}
+                      for group, count in [('a', 2), ('b', 2), ('c', 4)]
+                  ]}
+        (inputs / 'inline.json').write_text(json.dumps(inline))
+        legacy = {'emojiData': [{'setId': 'animals', 'emojis': [{'text': '[Cat]', 'imageKey': 'v3_cat'},
+                                                                {'text': 'Dog', 'imageKey': 'emoji_dog.png'}]}]}
+        (inputs / 'legacy.json').write_text(json.dumps(legacy))
+        (inputs / 'remote.json').write_text(json.dumps({'id': 'remote', 'name': 'Cached remote',
+                                                       'remoteUrl': 'https://cdn.example.com/stickers.json'}))
+        (inputs / '.cache').mkdir()
+        (inputs / '.cache/remote.json').write_text(json.dumps(legacy))
+        (inputs / 'table.tsv').write_text('Key\t名称\nDULLSTARE\t凝视\n', encoding='utf-8')
+        command = [sys.executable, str(Path(ROOT) / 'tools/market_builder.py'), '--input-dir', str(inputs),
+                   '--out-dir', str(output), '--market-id', 'example', '--market-name', 'Example Market',
+                   '--description', 'Description', '--scope', 'tenant', '--max-pack-items', '3', '--no-network']
+        run = subprocess.run(command, capture_output=True, text=True, check=True)
+        self.assertIn('Built 7 pack(s)', run.stdout)
+        registry = json.loads((output / 'registry.json').read_text())
+        self.assertEqual((registry['v'], registry['id'], registry['name'], registry['description']),
+                         (1, 'example', 'Example Market', 'Description'))
+        packs = registry['packs']
+        self.assertEqual([p['id'] for p in packs], ['cats-p1', 'cats-p2', 'cats-p3', 'cats-p4', 'legacy', 'remote', 'table'])
+        self.assertEqual([p['count'] for p in packs], [2, 2, 3, 1, 2, 2, 1])
+        self.assertEqual(packs[0]['tags'], ['cute'])
+        self.assertEqual(packs[0]['coverUrl'], inline['coverUrl'])
+        data = [json.loads((output / p['packUrl']).read_text()) for p in packs]
+        self.assertEqual([it[0] for p in data[:4] for it in p['items']], ['a0', 'a1', 'b0', 'b1', 'c0', 'c1', 'c2', 'c3'])
+        self.assertEqual(data[3]['groups'], [{'id': 'c', 'name': 'c', 'count': 1}])
+        self.assertTrue(all(it[-1] == 0 for p in data[:4] for it in p['items']))
+        self.assertEqual(data[4]['kind'], 'sticker-image')
+        self.assertEqual(data[5]['items'], [['v3_cat', 'Cat', 0], ['emoji_dog.png', 'Dog', 0]])
+        self.assertEqual(data[6]['items'], [['DULLSTARE', '凝视', '', 0]])
+        self.assertTrue(all(p['scope'] == 'tenant' and p['version'] for p in packs))
+        self.assertIn('Access-Control-Allow-Origin: *', (output / '_headers').read_text())
+
+    def test_market_builder_rejects_duplicate_ids_and_missing_offline_source(self):
+        input_dir = Path(self.tmp) / 'input'
+        input_dir.mkdir()
+        output = Path(self.tmp) / 'out'
+        remote = input_dir / 'remote.json'
+        remote.write_text('{"id":"remote","name":"Remote","remoteUrl":"https://cdn.example.com/missing.json"}')
+        with mock.patch.object(catalog_builder.urllib.request, 'build_opener') as opener:
+            with self.assertRaisesRegex(ValueError, 'remote.json: no usable catalog'):
+                market_builder.build_market(input_dir, output, 'example', 'Example', allow_network=False)
+            opener.assert_not_called()
+        for name in ('inline', 'remote'):
+            (input_dir / (name + '.json')).write_text('{"id":"same","name":"Pack","items":[["WAVE","Wave","",0]]}')
+        with self.assertRaisesRegex(ValueError, 'Duplicate pack ID: same'):
+            market_builder.build_market(input_dir, output, 'example', 'Example')
+        self.assertFalse(output.exists())
+
     def test_watcher_detects_missing_plugins_and_dedupes_notification(self):
         import watch
         app, _ = make_fake_lark_app(self.tmp, b'console.log("fresh-update");\n')
@@ -234,6 +339,43 @@ class WatcherAndCliTests(unittest.TestCase):
             body = f.read()
         self.assertIn('--reapply-all', body)
         self.assertIn('--check-quiet', body)
+        self.assertIn('--data-only', body)
+        self.assertIn('--add-market', body)
+
+    def test_installer_adds_remote_catalog_url_with_data_only(self):
+        import install
+        app, asar_path = make_fake_lark_app(self.tmp, b'console.log("clean");\n')
+        with open(asar_path, 'rb') as f:
+            before_bytes = f.read()
+        remote_payload = {
+            'emojiData': [
+                {'setId': 'set1', 'emojis': [{'text': 'Wave', 'imageKey': 'v2_abc123g'}]}
+            ]
+        }
+
+        def fake_fetch(cache_dir, cat_id, url, allow_network=True):
+            os.makedirs(cache_dir, exist_ok=True)
+            with open(os.path.join(cache_dir, cat_id + '.json'), 'w', encoding='utf-8') as fp:
+                json.dump(remote_payload, fp)
+            return remote_payload
+
+        with mock.patch.object(catalog_builder, 'fetch_remote_json', side_effect=fake_fetch), \
+             mock.patch.object(sys, 'argv', ['install.py', '--app', app, '--kit-home', self.kit_home,
+                                             '--data-only', '--add-catalog', 'https://stickers.example.com/api/emojis']):
+            install.main()
+
+        with open(asar_path, 'rb') as f:
+            self.assertEqual(f.read(), before_bytes)
+        with open(os.path.join(self.kit_home, 'live-data.json'), 'r', encoding='utf-8') as f:
+            live = json.load(f)
+        self.assertEqual(len(live['catalogs']), 1)
+        self.assertEqual(live['catalogs'][0]['kind'], 'sticker-image')
+        self.assertEqual(live['catalogs'][0]['items'][0][0], 'v2_abc123g')
+
+        with mock.patch.object(sys, 'argv', ['install.py', '--app', app, '--kit-home', self.kit_home,
+                                             '--data-only', '--add-catalog', 'http://insecure.example.com/emojis.json']):
+            with self.assertRaises(SystemExit):
+                install.main()
 
     def test_copy_if_distinct_handles_in_place_install_run(self):
         import install

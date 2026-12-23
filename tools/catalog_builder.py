@@ -4,6 +4,7 @@
 Zero dependencies: Python 3 stdlib only.
 """
 import base64
+import csv
 import gzip
 import hashlib
 import json
@@ -17,6 +18,10 @@ SAFE_CATALOG_ID = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
 SAFE_IMAGE_KEY = re.compile(r'^[A-Za-z0-9_.-]{1,256}$')
 IMAGE_ASSET_KEY = re.compile(r'^(?:v[23]_|img_)|\.(?:png|jpe?g|gif|webp)$', re.I)
 REACTION_FILENAME = re.compile(r'\.(?:png|jpe?g|gif|webp)$', re.I)
+TABLE_KEY = re.compile(r'^(?:\d{5,}|(?!\d+$)[A-Za-z0-9][A-Za-z0-9_-]{1,63})$', re.ASCII)
+TABLE_EXTENSIONS = ('.tsv', '.csv', '.md')
+CDN_BASE = 'https://s3-imfile.feishucdn.com/static-resource/v1/'
+REACTION_BASE = 'https://sf3-cn.feishucdn.com/obj/lark-reaction-cn/'
 REMOTE_CACHE_TTL_SEC = 24 * 60 * 60
 # Keep embedded base64 payload compact so combined lark-api-injected.js stays well
 # below Lark Desktop's ~704 KiB preload script buffer ceiling (0xB0000 bytes).
@@ -29,15 +34,91 @@ def default_kit_home():
 
 
 def safe_https_base(value):
-    if not isinstance(value, str):
-        return None
-    s = value.strip()
+    s = market_url(value)
     if not s:
         return None
-    parsed = urllib.parse.urlparse(s)
-    if parsed.scheme != 'https' or not parsed.netloc:
-        return None
     return s if s.endswith('/') else s + '/'
+
+
+def market_url(value):
+    if not isinstance(value, str) or not re.match(r'^https://[^/\\?#\s]+', value.strip(), re.I):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(value.strip())
+        if not parsed.hostname or parsed.username is not None or re.search(r'[\\\s]', parsed.netloc):
+            return None
+        port = parsed.port
+    except ValueError:
+        return None
+    host = parsed.netloc.lower().rsplit(':443', 1)[0] if port == 443 else parsed.netloc.lower()
+    return urllib.parse.urlunsplit(('https', host, parsed.path or '/', parsed.query, parsed.fragment))
+
+
+def load_markets(kit_home):
+    try:
+        with open(os.path.join(kit_home, 'markets.json'), encoding='utf-8') as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    markets = {}
+    for entry in raw:
+        url = market_url(entry.get('url')) if isinstance(entry, dict) else None
+        if not url:
+            continue
+        name = entry.get('name')
+        markets[url] = {'url': url}
+        if isinstance(name, str) and name.strip():
+            markets[url]['name'] = name.strip()
+    return list(markets.values())
+
+
+def file_catalog_id(path):
+    stem = os.path.splitext(os.path.basename(path))[0]
+    cat_id = re.sub('[^A-Za-z0-9_-]+', '-', stem).strip('-')
+    if cat_id != stem or len(cat_id) > 64:
+        return (cat_id[:51] or 'table') + '-' + hashlib.sha256(stem.encode()).hexdigest()[:12]
+    return cat_id
+
+
+def read_table_catalog(path):
+    ext = os.path.splitext(path)[1].lower()
+    with open(path, encoding='utf-8-sig', newline='') as f:
+        if ext == '.md':
+            rows = [re.sub(r'^\||\|$', '', line.strip()).split('|') for line in f if '|' in line]
+        else:
+            rows = list(csv.reader(f, delimiter='\t' if ext == '.tsv' else ',', skipinitialspace=True))
+    headers = {}
+    items = []
+    aliases = {
+        'key': {'key', 'emojikey', '表情键', '表情key'},
+        'label': {'label', 'name', '名称', '表情名称'},
+        'image': {'imagekey', '图片key', '图片键'},
+    }
+    for row in rows:
+        cells = [cell.strip() for cell in row]
+        if len(cells) < 2 or all(re.fullmatch(r':?-{3,}:?', c) for c in cells):
+            continue
+        h = {kind: i for i, cell in enumerate(cells) for kind, names in aliases.items() if cell.lower() in names}
+        if len(h) >= 2:
+            headers = h
+            continue
+        keys = [i for i, cell in enumerate(cells) if TABLE_KEY.fullmatch(cell) and not IMAGE_ASSET_KEY.search(cell)]
+        images = [i for i, cell in enumerate(cells) if SAFE_IMAGE_KEY.fullmatch(cell) and IMAGE_ASSET_KEY.search(cell)]
+        k = headers.get('key')
+        if k is None:
+            k = next((i for i in keys if cells[i].isdigit()), None)
+        if k is None:
+            k = next((i for i in keys if re.fullmatch(r'[A-Z][A-Z0-9_-]*', cells[i])), keys[-1] if keys else None)
+        if k not in keys:
+            continue
+        image = headers.get('image', images[0] if images else None)
+        label = headers.get('label', next((i for i, c in enumerate(cells) if c and i not in (k, image)), None))
+        items.append({'key': cells[k], 'label': cells[label] if label is not None and label < len(cells) else '',
+                      'imageKey': cells[image] if image is not None and image < len(cells) else ''})
+    return {'id': file_catalog_id(path), 'name': os.path.splitext(os.path.basename(path))[0],
+            'kind': 'inline', 'groups': [{'id': 'table', 'name': '表格导入', 'items': items}]}
 
 
 def build_sticker_preview_url(image_key, cdn_base=None, reaction_cdn_base=None):
@@ -90,14 +171,13 @@ def fetch_remote_json(cache_dir, cat_id, remote_url, allow_network=True):
             pass
     if not allow_network:
         return None
-    parsed = urllib.parse.urlparse(remote_url)
-    if parsed.scheme != 'https':
+    if not market_url(remote_url):
         return None
     req = urllib.request.Request(
         remote_url,
         headers={'Accept': 'application/json', 'Accept-Encoding': 'gzip', 'User-Agent': 'lark-inline-emoji/0.1'},
     )
-    with urllib.request.urlopen(req, timeout=25) as resp:
+    with urllib.request.build_opener(HttpsRedirect()).open(req, timeout=25) as resp:
         body = resp.read()
         if resp.headers.get('Content-Encoding', '').lower() == 'gzip':
             body = gzip.decompress(body)
@@ -106,6 +186,27 @@ def fetch_remote_json(cache_dir, cat_id, remote_url, allow_network=True):
     with open(cache_file, 'w', encoding='utf-8') as f:
         json.dump(data, f, ensure_ascii=False)
     return data
+
+
+class HttpsRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not market_url(newurl):
+            raise ValueError('Remote catalog redirects must use HTTPS')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def prepare_catalog(raw, default_id, remote_data=None):
+    if not isinstance(raw, dict):
+        return raw
+    has_rows = isinstance(raw.get('groups'), list) or isinstance(raw.get('items'), list)
+    if (isinstance(raw.get('emojiData'), list) or
+            (not has_rows and isinstance(remote_data, dict) and isinstance(remote_data.get('emojiData'), list))):
+        return {**raw, 'id': raw.get('id') or default_id, 'name': raw.get('name') or '贴纸词库',
+                'kind': 'sticker-image', 'cdnBase': raw.get('cdnBase') or CDN_BASE,
+                'reactionCdnBase': raw.get('reactionCdnBase') or REACTION_BASE}
+    if isinstance(remote_data, dict) and not has_rows:
+        return dict(remote_data, **raw)
+    return raw
 
 
 def normalize_catalog(raw, remote_data=None):
@@ -121,15 +222,42 @@ def normalize_catalog(raw, remote_data=None):
     reaction_cdn_base = safe_https_base(raw.get('reactionCdnBase'))
 
     raw_groups = []
-    if isinstance(raw.get('groups'), list):
+    if isinstance(raw.get('items'), list):
+        metadata = raw.get('groups') if isinstance(raw.get('groups'), list) else []
+        by_group = {}
+        for row in raw['items']:
+            if isinstance(row, list) and row:
+                i = 3 if kind == 'inline' else 2
+                idx = row[i] if len(row) > i and type(row[i]) is int and row[i] >= 0 else 0
+                group = metadata[idx] if idx < len(metadata) and isinstance(metadata[idx], dict) else {}
+                gid = str(group.get('id') or 'g-%d' % (idx + 1))
+                gname = str(group.get('name') or 'Group %d' % (idx + 1))
+                item = {'label': row[1] if len(row) > 1 else ''}
+                if kind == 'inline':
+                    item.update(key=row[0], imageKey=row[2] if len(row) > 2 else '')
+                else:
+                    item['imageKey'] = row[0]
+            elif isinstance(row, dict):
+                group = next((g for g in metadata if isinstance(g, dict) and (not row.get('groupId') or g.get('id') == row['groupId'])), {})
+                gid = str(row.get('groupId') or group.get('id') or 'g-1')
+                gname = str(group.get('name') or row.get('groupName') or 'Group 1')
+                item = row
+            else:
+                continue
+            by_group.setdefault(gid, (gid, gname, []))[2].append(item)
+        raw_groups = list(by_group.values())
+    elif isinstance(raw.get('groups'), list):
         for idx, g in enumerate(raw['groups']):
             if not isinstance(g, dict) or not isinstance(g.get('items'), list):
                 continue
             gid = str(g.get('id') or ('g-%d' % (idx + 1))).strip()
             gname = str(g.get('name') or ('Group %d' % (idx + 1))).strip()
             raw_groups.append((gid, gname, g['items']))
-    elif isinstance(remote_data, dict) and isinstance(remote_data.get('emojiData'), list):
-        for idx, s in enumerate(remote_data['emojiData']):
+    else:
+        sets = raw.get('emojiData')
+        if not isinstance(sets, list):
+            sets = remote_data.get('emojiData') if isinstance(remote_data, dict) else None
+        for idx, s in enumerate(sets if isinstance(sets, list) else []):
             if not isinstance(s, dict) or not isinstance(s.get('emojis'), list) or not s['emojis']:
                 continue
             emojis = s['emojis']
@@ -192,6 +320,26 @@ def normalize_catalog(raw, remote_data=None):
     return out
 
 
+def read_catalog_file(path, cache_dir, allow_network):
+    if os.path.splitext(path)[1].lower() in TABLE_EXTENSIONS:
+        raw = read_table_catalog(path)
+    else:
+        with open(path, encoding='utf-8-sig') as f:
+            raw = json.load(f)
+    remote_data = None
+    if isinstance(raw, dict):
+        url = market_url(raw.get('remoteUrl'))
+        cat_id = str(raw.get('id') or file_catalog_id(path)).strip()
+        if url and SAFE_CATALOG_ID.fullmatch(cat_id):
+            try:
+                remote_data = fetch_remote_json(cache_dir, cat_id, url, allow_network=allow_network)
+            except (OSError, ValueError):
+                if not isinstance(raw.get('groups'), list) and not isinstance(raw.get('items'), list):
+                    raise
+    raw = prepare_catalog(raw, file_catalog_id(path), remote_data)
+    return raw, normalize_catalog(raw, remote_data)
+
+
 def load_favorites_seed(kit_home):
     path = os.path.join(kit_home, 'favorites.json')
     if not os.path.isfile(path):
@@ -225,25 +373,15 @@ def load_catalogs_dir(catalogs_dir, allow_network=True):
     cache_dir = os.path.join(catalogs_dir, '.cache')
     by_id = {}
     for fn in sorted(os.listdir(catalogs_dir)):
-        if not fn.endswith('.json') or fn.startswith('.'):
+        if not fn.lower().endswith(('.json',) + TABLE_EXTENSIONS) or fn.startswith('.'):
             continue
         full = os.path.join(catalogs_dir, fn)
         if not os.path.isfile(full):
             continue
         try:
-            with open(full, 'r', encoding='utf-8') as f:
-                raw = json.load(f)
+            _, cat = read_catalog_file(full, cache_dir, allow_network)
         except Exception:
             continue
-        remote_data = None
-        remote_url = raw.get('remoteUrl') if isinstance(raw, dict) else None
-        cat_id = str(raw.get('id') or '').strip() if isinstance(raw, dict) else ''
-        if isinstance(remote_url, str) and remote_url.strip() and SAFE_CATALOG_ID.match(cat_id):
-            try:
-                remote_data = fetch_remote_json(cache_dir, cat_id, remote_url.strip(), allow_network=allow_network)
-            except Exception:
-                remote_data = None
-        cat = normalize_catalog(raw, remote_data)
         if cat:
             by_id[cat['id']] = cat
     return sorted(by_id.values(), key=lambda c: (c['order'], c['name']))
@@ -293,10 +431,12 @@ def build_bundle(kit_home, allow_network=True, max_embed_b64_bytes=MAX_EMBED_B64
     catalogs_dir = os.path.join(kit_home, 'catalogs')
     catalogs = load_catalogs_dir(catalogs_dir, allow_network=allow_network)
     favorites = load_favorites_seed(kit_home)
+    markets = load_markets(kit_home)
     payload = {
         'v': 1,
         'favorites': favorites,
         'catalogs': catalogs,
+        'markets': markets,
     }
     raw_bytes, gz_bytes, _ = _encode_payload(payload)
     digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
@@ -320,6 +460,7 @@ def build_bundle(kit_home, allow_network=True, max_embed_b64_bytes=MAX_EMBED_B64
     lines = []
     if embedded_b64:
         lines.append('window.__LARK_INLINE_EMOJI_DATA_GZ__=' + json.dumps(embedded_b64) + ';')
+    lines.append('window.__LARK_INLINE_EMOJI_MARKETS__=' + json.dumps(markets, separators=(',', ':')).replace('<', '\\u003c') + ';')
     lines.append('window.__LARK_INLINE_EMOJI_LIVE_URL__=' + json.dumps(live_json_url) + ';')
     lines.append('window.__LARK_INLINE_EMOJI_STAMP_URL__=' + json.dumps(live_stamp_url) + ';')
     js_content = '\n'.join(lines) + '\n'

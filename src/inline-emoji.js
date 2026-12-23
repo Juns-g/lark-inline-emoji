@@ -29,6 +29,19 @@
     var REACTION_FILENAME = /\.(?:png|jpe?g|gif|webp)$/i;
     var PAGE_SIZE = 60;
     var LIVE_POLL_MS = 8000;
+    var SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+    var SAFE_IMAGE_KEY = /^[A-Za-z0-9_.-]{1,256}$/;
+    var INLINE_KEY = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+    var TABLE_KEY = /^(?:\d{5,}|(?!\d+$)[A-Za-z0-9][A-Za-z0-9_-]{1,63})$/;
+    var CDN_BASE = 'https://s3-imfile.feishucdn.com/static-resource/v1/';
+    var REACTION_BASE = 'https://sf3-cn.feishucdn.com/obj/lark-reaction-cn/';
+    var BUILTIN_MARKET = {
+      id: 'public-default', name: '公开表情市场', builtin: true,
+      url: 'https://cdn.jsdelivr.net/gh/Juns-g/lark-inline-emoji-market@main/registry.json',
+      fallbackUrl: 'https://raw.githubusercontent.com/Juns-g/lark-inline-emoji-market/main/registry.json',
+    };
+    var MARKET_STORAGE_KEY = 'lark_inline_emoji_markets_v1';
+    var MARKET_CACHE_NAME = 'lark-inline-emoji-cache-v1';
 
     // ---------- Pure helpers (exported for unit tests) ----------
     function cleanLabel(raw) {
@@ -202,12 +215,263 @@
       return out;
     }
 
+    function resolvePackUrl(value, base) {
+      if (typeof value !== 'string' || !value.trim() || (!base && !/^https:\/\//i.test(value.trim()))) return '';
+      try {
+        var url = new URL(value.trim(), base);
+        if (url.protocol === 'https:' && !url.username && !url.password) return url.href;
+      } catch (e) {}
+      return '';
+    }
+
+    function legacyId(seed) {
+      var hash = 2166136261;
+      for (var i = 0; i < seed.length; i++) hash = Math.imul(hash ^ seed.charCodeAt(i), 16777619);
+      return 'legacy-' + (hash >>> 0).toString(16);
+    }
+
+    function normalizeRemoteCatalog(raw, sourceUrl) {
+      if (!raw || typeof raw !== 'object') return null;
+      var legacy = Array.isArray(raw.emojiData);
+      var id = String(raw.id || (legacy && legacyId(sourceUrl || JSON.stringify(raw))) || '');
+      var name = cleanLabel(raw.name) || (legacy ? '贴纸词库' : '');
+      if (!SAFE_ID.test(id) || !name || (!legacy && raw.kind && !['inline', 'sticker-image'].includes(raw.kind))) return null;
+      var kind = legacy || raw.kind === 'sticker-image' ? 'sticker-image' : 'inline';
+      var groups = legacy ? raw.emojiData.map(function (set, index) {
+        if (!set || !Array.isArray(set.emojis)) return null;
+        var first = set.emojis.find(function (it) { return it && typeof it.text === 'string' && it.text.trim(); });
+        return { id: set.setId, name: first ? cleanLabel(first.text).slice(0, 16) : '分组 ' + (index + 1), items: set.emojis };
+      }) : (Array.isArray(raw.groups) ? raw.groups : []);
+      var seen = new Set();
+      var byGroup = new Map();
+      var items = [];
+      var outputGroups = [];
+      function add(row, group, index) {
+        if (!row || typeof row !== 'object') return;
+        var inline = kind === 'inline';
+        var tuple = Array.isArray(row);
+        var key = inline ? String((tuple ? row[0] : row.key || row.id || row.emojiKey) || '').trim() : '';
+        var imageKey = String((tuple ? row[inline ? 2 : 0] : row.imageKey || (!inline && row.key)) || '').trim();
+        if (!SAFE_IMAGE_KEY.test(imageKey)) imageKey = '';
+        var imageUrl = resolvePackUrl(row.imageUrl, sourceUrl);
+        if (inline && (!INLINE_KEY.test(key) || IMAGE_ASSET_KEY.test(key))) return;
+        var identity = inline ? key : imageKey || imageUrl;
+        if (!identity || seen.has(identity)) return;
+        seen.add(identity);
+        var gid = String((group && group.id) || row.groupId || 'g-' + (index + 1));
+        var gname = cleanLabel((group && group.name) || row.groupName) || '分组 ' + (index + 1);
+        if (!byGroup.has(gid)) {
+          var meta = { id: gid, name: gname, count: 0 };
+          byGroup.set(gid, meta);
+          outputGroups.push(meta);
+        }
+        var outputGroup = byGroup.get(gid);
+        outputGroup.count++;
+        var item = { label: cleanLabel(tuple ? row[1] : row.label || row.text) || identity, imageKey: imageKey,
+          groupId: gid, groupName: outputGroup.name };
+        if (key) item.key = key;
+        if (imageUrl) item.imageUrl = imageUrl;
+        items.push(item);
+      }
+      groups.forEach(function (group, i) {
+        if (group && Array.isArray(group.items)) group.items.forEach(function (row) { add(row, group, i); });
+      });
+      if (Array.isArray(raw.items)) raw.items.forEach(function (row) {
+        var i = Array.isArray(row) ? Number(row[kind === 'inline' ? 3 : 2]) || 0 : 0;
+        var group = Array.isArray(row) ? groups[i] : (row && row.groupId ? groups.find(function (g) {
+          return g && String(g.id) === String(row.groupId);
+        }) : groups[0]);
+        add(row, group, i);
+      });
+      if (!items.length) return null;
+      function base(value, fallback) {
+        var url = resolvePackUrl(value || fallback, sourceUrl);
+        return url && (url.endsWith('/') ? url : url + '/');
+      }
+      return { id: id, name: name, kind: kind, groups: outputGroups, items: items,
+        _marketMedia: Boolean(sourceUrl),
+        order: typeof raw.order === 'number' ? raw.order : 100,
+        cdnBase: base(raw.cdnBase, legacy ? CDN_BASE : ''),
+        reactionCdnBase: base(raw.reactionCdnBase, legacy ? REACTION_BASE : '') };
+    }
+
+    function parseMarketRegistry(raw, registryUrl) {
+      if (!raw || !resolvePackUrl(registryUrl)) return null;
+      if (Array.isArray(raw.packs)) {
+        if (raw.v !== 1 || !SAFE_ID.test(raw.id || '') || typeof raw.name !== 'string' || !raw.name.trim()) return null;
+        var seen = new Set();
+        var packs = raw.packs.reduce(function (out, p) {
+          if (!p || typeof p.id !== 'string' || !SAFE_ID.test(p.id) || typeof p.name !== 'string' || !p.name.trim() || seen.has(p.id)) return out;
+          var url = resolvePackUrl(p.packUrl, registryUrl);
+          if (!url || (p.kind && !['inline', 'sticker-image'].includes(p.kind))) return out;
+          seen.add(p.id);
+          out.push({ id: p.id, name: p.name, description: cleanLabel(p.description), scope: p.scope,
+            kind: p.kind || 'inline', count: Number.isSafeInteger(p.count) && p.count >= 0 ? p.count : null,
+            tags: Array.isArray(p.tags) ? p.tags.filter(function (tag) { return typeof tag === 'string'; }) : [],
+            coverUrl: resolvePackUrl(p.coverUrl, registryUrl), version: String(p.version || ''), packUrl: url });
+          return out;
+        }, []);
+        if (raw.packs.length && !packs.length) return null;
+        return { id: raw.id, name: raw.name, description: cleanLabel(raw.description), updatedAt: raw.updatedAt, packs: packs };
+      }
+      var cat = normalizeRemoteCatalog(raw, registryUrl);
+      if (!cat) return null;
+      var desc = cleanLabel(raw.description);
+      return { id: cat.id, name: cat.name, description: desc, packs: [{ id: cat.id, name: cat.name, description: desc,
+        kind: cat.kind, scope: raw.scope, count: cat.items.length, coverUrl: resolvePackUrl(raw.coverUrl, registryUrl),
+        tags: Array.isArray(raw.tags) ? raw.tags.filter(function (tag) { return typeof tag === 'string'; }) : [],
+        version: String(raw.version || ''), packUrl: registryUrl, catalog: cat }] };
+    }
+
+    var IMPORT_ATTRS = ['data-lark-emoji-key', 'data-emotion-key', 'data-emoji-key', 'data-emoji', 'data-emotion'];
+
+    function importHtml(html) {
+      var template = document.createElement('template');
+      // Template contents are inert; never attach clipboard nodes to the page.
+      if (!template.content) return [];
+      template.innerHTML = html;
+      return Array.from(template.content.querySelectorAll(IMPORT_ATTRS.map(function (a) { return '[' + a + ']'; }).join(',')))
+        .map(function (el) {
+          var key = IMPORT_ATTRS.map(function (a) { return (el.getAttribute(a) || '').trim(); }).find(function (v) {
+            return INLINE_KEY.test(v) && !IMAGE_ASSET_KEY.test(v);
+          });
+          var img = el.tagName === 'IMG' ? el : el.querySelector('img');
+          var src = (img && img.getAttribute('src')) || '';
+          var match = src.match(/[?&]key=([^&#]+)/) || src.match(/(?:^|\/)(emoji_[\w.-]+\.png)(?=[?#]|$)/i);
+          var imageKey = '';
+          if (match) { try { imageKey = decodeURIComponent(match[1]); } catch (e) {} }
+          var label = el.getAttribute('title') || el.getAttribute('aria-label') || el.getAttribute('alt') ||
+          (img && (img.getAttribute('title') || img.getAttribute('aria-label') || img.getAttribute('alt'))) || el.textContent;
+          return { key: key, label: label, imageKey: imageKey };
+        }).filter(function (it) { return it.key; });
+    }
+
+    function tableCells(line, delimiter) {
+      if (delimiter === '|') return line.replace(/^\||\|$/g, '').split('|');
+      var cells = [''];
+      var quoted = false;
+      for (var i = 0; i < line.length; i++) {
+        var ch = line[i];
+        var cell = cells.length - 1;
+        if (ch === '"' && (quoted || !cells[cell].trim())) {
+          if (quoted && line[i + 1] === '"') { cells[cell] += ch; i++; }
+          else quoted = !quoted;
+        } else if (ch === delimiter && !quoted) cells.push('');
+        else cells[cell] += ch;
+      }
+      return cells;
+    }
+
+    function parseEmojiImportInput(text, html) {
+      var result = { inlineItems: [], imageKeys: [], catalog: null };
+      var byKey = new Map();
+      var images = new Set();
+      function record(key, label, imageKey, source) {
+        key = String(key || '').trim();
+        imageKey = String(imageKey || '').trim();
+        if (IMAGE_ASSET_KEY.test(key)) { if (SAFE_IMAGE_KEY.test(key)) images.add(key); return; }
+        if (!key) { if (SAFE_IMAGE_KEY.test(imageKey)) images.add(imageKey); return; }
+        if (key.length > 128) return;
+        var it = byKey.get(key);
+        label = cleanLabel(label) || key;
+        if (!it) {
+          it = { key: key, label: label, imageKey: '' };
+          byKey.set(key, it);
+          result.inlineItems.push(it);
+        }
+        if (it.label === key) it.label = label;
+        if (!it.imageKey && SAFE_IMAGE_KEY.test(imageKey)) it.imageKey = imageKey;
+        if (source) {
+          var url = resolvePackUrl(source.imageUrl);
+          if (url) it.imageUrl = url;
+          if (typeof source.addedAt === 'number') it.addedAt = source.addedAt;
+        }
+      }
+      function add(it) { record(it.key || it.id || it.emojiKey, it.label || it.text, it.imageKey, it); }
+      var raw = String(text || '').trim();
+      var isHtml = /^</.test(raw);
+      var fromHtml = (html || isHtml) && typeof document.createElement === 'function' ? importHtml(html || raw) : [];
+      if (fromHtml.length) fromHtml.forEach(add);
+      else if (!isHtml && /^[\[{]/.test(raw)) {
+        var data;
+        try { data = JSON.parse(raw); } catch (e) { return result; }
+        result.catalog = normalizeRemoteCatalog(data);
+        var rows = result.catalog ? result.catalog.items : (Array.isArray(data) ? data : data && data.items);
+        if (Array.isArray(rows)) rows.forEach(function (it) { if (it && typeof it === 'object') add(it); });
+      } else if (!isHtml) {
+        var headers = {};
+        var markdown = /^\s*\|?\s*:?-{3,}:?\s*\|\s*:?-{3,}:?[\s|:\-]*$/m.test(raw);
+        raw.split(/\r?\n/).forEach(function (line) {
+          line = line.trim();
+          if (!line) return;
+          var eq = line.match(/^([^\s,，;；=]+)=(.+)$/);
+          var assignment = eq && eq[2].match(/^("(?:[^"\\]|\\.)*"|[^\s,，;；|]+)(?:\|([A-Za-z0-9_.-]{1,256}))?$/);
+          if (assignment) {
+            var label = assignment[1];
+            if (label[0] === '"') { try { label = JSON.parse(label); } catch (e) {} }
+            record(eq[1], label, assignment[2]);
+            return;
+          }
+          var delimiter = line.includes('\t') ? '\t' : (markdown && line.includes('|')) || /^\|.*\|$/.test(line) ? '|' : line.includes(',') ? ',' : '';
+          var cells = delimiter ? tableCells(line, delimiter).map(function (cell) { return cell.trim(); }) : [];
+          if (cells.length && cells.every(function (cell) { return /^:?-{3,}:?$/.test(cell); })) return;
+          var h = cells.map(function (cell) {
+            if (/^(?:key|emojikey|表情键|表情key)$/i.test(cell)) return 'key';
+            if (/^(?:label|name|名称|表情名称)$/i.test(cell)) return 'label';
+            if (/^(?:imagekey|图片key|图片键)$/i.test(cell)) return 'image';
+            return '';
+          });
+          if (h.filter(Boolean).length >= 2) { headers[delimiter] = h; return; }
+          var image = cells.findIndex(function (cell) { return SAFE_IMAGE_KEY.test(cell) && IMAGE_ASSET_KEY.test(cell); });
+          var keyIndices = cells.map(function (cell, i) { return TABLE_KEY.test(cell) && !IMAGE_ASSET_KEY.test(cell) ? i : -1; })
+            .filter(function (i) { return i >= 0; });
+          var header = headers[delimiter];
+          var k = header && header.includes('key') ? header.indexOf('key') : keyIndices.find(function (i) { return /^\d{5,}$/.test(cells[i]); });
+          if (k == null) k = keyIndices.find(function (i) { return /^[A-Z][A-Z0-9_-]*$/.test(cells[i]); });
+          if (k == null) k = keyIndices[keyIndices.length - 1];
+          var table = delimiter && (delimiter !== ',' || header || (cells.length === 3 && image >= 0 && cells.some(function (cell, i) {
+            return i !== image && i !== k && (!TABLE_KEY.test(cell) || line.includes('"'));
+          })) ||
+            (cells.length === 2 && (line.includes('"') || (k != null && cells.some(function (cell, i) {
+              return i !== k && i !== image && /[^\x00-\x7f]/.test(cell) && !cell.includes('=');
+            })))));
+          if (table) {
+            if (header && header.includes('image')) image = header.indexOf('image');
+            var l = header && header.includes('label') ? header.indexOf('label') : cells.findIndex(function (cell, i) {
+              return cell && i !== k && i !== image;
+            });
+            record(keyIndices.includes(k) ? cells[k] : '', cells[l], cells[image]);
+            return;
+          }
+          var parsed = parseKeysInput(line);
+          parsed.entries.forEach(function (it) {
+            var parts = it.label.split('|');
+            record(it.key, parts[0], parts[1]);
+          });
+          parsed.imageKeys.forEach(function (imageKey) { record(imageKey); });
+        });
+      }
+      result.imageKeys = Array.from(images);
+      return result;
+    }
+
     // ---------- State ----------
     var state = {
       favorites: [],
       catalogs: [],
+      localCatalogs: [],
+      installedCatalogs: [],
+      markets: [],
+      activeMarket: '',
+      marketForm: false,
+      marketInput: '',
+      marketMessage: '',
+      marketPreview: null,
+      marketQuery: '',
+      importDraft: '',
+      importHint: '',
       open: false,
-      view: 'favorites', // 'favorites' | 'catalog'
+      view: 'favorites',
       editing: false,
       addingOpen: false,
       query: '',
@@ -223,6 +487,195 @@
       liveApplied: false,
       lastLiveError: '',
     };
+
+    // ---------- Market persistence and lazy fetch ----------
+    var configuredMarkets = [];
+    var subscriptions = [];
+    var registries = new Map();
+    var registryRequests = new Map();
+    var packRequests = new Map();
+    var memoryCache = new Map();
+    var dbPromise;
+    var installedReady;
+    var installedWrites = Promise.resolve();
+    var marketBusy = false;
+    var installing = new Set();
+
+    function readStorage(key) {
+      try { return JSON.parse(window.localStorage.getItem(key)); } catch (e) { return null; }
+    }
+
+    function writeStorage(key, value) {
+      try { window.localStorage.setItem(key, JSON.stringify(value)); } catch (e) {}
+    }
+
+    function marketDatabase() {
+      if (!dbPromise) dbPromise = new Promise(function (resolve) {
+        try {
+          var request = window.indexedDB.open(MARKET_CACHE_NAME, 1);
+          var blocked = false;
+          request.onupgradeneeded = function () {
+            request.result.createObjectStore('packs');
+            request.result.createObjectStore('installed');
+          };
+          request.onsuccess = function () {
+            var db = request.result;
+            if (blocked) db.close();
+            else {
+              db.onversionchange = function () { db.close(); dbPromise = null; };
+              resolve(db);
+            }
+          };
+          request.onerror = function () { resolve(null); };
+          request.onblocked = function () { blocked = true; resolve(null); };
+        } catch (e) { resolve(null); }
+      });
+      return dbPromise;
+    }
+
+    async function marketStorage(store, key, value) {
+      var write = arguments.length === 3;
+      var fallbackKey = MARKET_CACHE_NAME + ':' + store + ':' + key;
+      if (memoryCache.has(fallbackKey) && !write) return memoryCache.get(fallbackKey);
+      var fallback = write ? null : readStorage(fallbackKey);
+      if (fallback != null) return fallback;
+      var db = await marketDatabase();
+      if (db) {
+        try {
+          var found = await new Promise(function (resolve, reject) {
+            var tx = db.transaction(store, write ? 'readwrite' : 'readonly');
+            var objectStore = tx.objectStore(store);
+            var request = write ? objectStore.put(value, key) : objectStore.get(key);
+            tx.onabort = tx.onerror = function () { reject(tx.error); };
+            tx.oncomplete = function () { resolve(request.result); };
+          });
+          if (write || found !== undefined) {
+            if (write) {
+              memoryCache.delete(fallbackKey);
+              try { window.localStorage.removeItem(fallbackKey); } catch (e) {}
+            }
+            return write ? value : found;
+          }
+        } catch (e) {}
+      }
+      if (!write) return null;
+      memoryCache.set(fallbackKey, value);
+      writeStorage(fallbackKey, value);
+      return value;
+    }
+
+    function mergeInstalledCatalogs() {
+      var catalogs = new Map();
+      state.localCatalogs.concat(state.installedCatalogs).forEach(function (cat) {
+        if (!catalogs.has(cat.id)) catalogs.set(cat.id, cat);
+      });
+      if (state.view === 'catalog' && !catalogs.has(state.activeCatalogId)) state.activeGroupId = '';
+      state.catalogs = Array.from(catalogs.values());
+      syncDebugHandle();
+    }
+
+    function setInstalledCatalog(id, cat, marketInstalled) {
+      var operation = installedWrites.then(async function () {
+        await installedReady;
+        var next = state.installedCatalogs.filter(function (it) { return it.id !== id; });
+        if (cat) next.push(Object.assign({}, cat, { _marketInstalled: marketInstalled }));
+        await marketStorage('installed', 'catalogs', next);
+        state.installedCatalogs = next;
+        mergeInstalledCatalogs();
+        if (state.open && state.view !== 'favorites') renderPanel();
+      });
+      installedWrites = operation.catch(function () {});
+      return operation;
+    }
+
+    function syncMarketSources() {
+      var sources = new Map([[BUILTIN_MARKET.url, BUILTIN_MARKET]]);
+      configuredMarkets.concat(subscriptions).forEach(function (entry) {
+        var url = entry && resolvePackUrl(entry.url);
+        if (!url || url === BUILTIN_MARKET.url) return;
+        if (entry.removed) sources.delete(url);
+        else sources.set(url, { url: url, name: cleanLabel(entry.name) || (sources.get(url) || {}).name || '' });
+      });
+      state.markets = Array.from(sources.values());
+      if (!sources.has(state.activeMarket)) state.activeMarket = '';
+      if (state.open && state.view === 'market') refreshMarkets(false);
+    }
+
+    async function fetchMarketJson(url, force) {
+      if (!resolvePackUrl(url)) throw new Error('仅支持 HTTPS 链接');
+      var response;
+      try {
+        response = await fetch(url, { cache: force ? 'reload' : 'default', credentials: 'omit',
+          redirect: 'follow', referrerPolicy: 'no-referrer' });
+      } catch (e) { throw new Error('请求失败，请检查网络或跨域 (CORS)'); }
+      if (response.url && !resolvePackUrl(response.url)) throw new Error('仅支持 HTTPS 链接');
+      if (!response.ok) throw new Error('请求失败 (HTTP ' + response.status + ')');
+      var text = await response.text();
+      try { return { data: JSON.parse(text), url: response.url || url }; }
+      catch (e) { throw new Error('链接没有返回有效 JSON'); }
+    }
+
+    async function fetchRegistry(source, force) {
+      var urls = [source.url, source.fallbackUrl].filter(Boolean);
+      var lastError;
+      for (var i = 0; i < urls.length; i++) {
+        try {
+          var response = await fetchMarketJson(urls[i], force);
+          var registry = parseMarketRegistry(response.data, response.url);
+          if (!registry) throw new Error('JSON 不是有效的市场索引或词库');
+          await marketStorage('packs', 'registry:' + source.url, registry);
+          return registry;
+        } catch (e) { lastError = e; }
+      }
+      throw lastError;
+    }
+
+    function renderMarketIfOpen() {
+      if (state.open && state.view === 'market') renderPanel();
+    }
+
+    function refreshMarkets(force) {
+      state.markets.forEach(function (source) {
+        if ((!force && registries.has(source.url)) || registryRequests.has(source.url)) return;
+        var cacheKey = 'registry:' + source.url;
+        var request = (async function () {
+          try {
+            var cached = !force && await marketStorage('packs', cacheKey);
+            registries.set(source.url, { registry: cached || await fetchRegistry(source, force) });
+          } catch (e) {
+            var previous = registries.get(source.url);
+            var registry = (previous && previous.registry) || await marketStorage('packs', cacheKey);
+            registries.set(source.url, { registry: registry, error: e.message });
+          }
+        })();
+        registryRequests.set(source.url, request);
+        request.finally(function () {
+          registryRequests.delete(source.url);
+          renderMarketIfOpen();
+        });
+      });
+    }
+
+    async function loadMarketPack(pack) {
+      if (pack.catalog) return pack.catalog;
+      var key = 'pack:' + JSON.stringify([pack.packUrl, pack.id, pack.kind, pack.version]);
+      if (!packRequests.has(key)) {
+        var request = (async function () {
+          var cached = await marketStorage('packs', key);
+          if (cached) return cached;
+          var data = await fetchMarketJson(pack.packUrl, true);
+          var cat = normalizeRemoteCatalog(data.data, data.url);
+          if (!cat || cat.kind !== pack.kind || (!Array.isArray(data.data.emojiData) && cat.id !== pack.id)) {
+            throw new Error('词库内容与市场索引不匹配');
+          }
+          cat.id = pack.id;
+          return marketStorage('packs', key, cat);
+        })();
+        packRequests.set(key, request);
+      }
+      try { return await packRequests.get(key); }
+      finally { packRequests.delete(key); }
+    }
 
     function loadFavoritesFromStorage() {
       try {
@@ -265,6 +718,7 @@
       '  --lie-primary-fg:#ffffff;',
       '  --lie-yellow:#f5a623;',
       '  --lie-green:#2ea121;',
+      '  --lie-danger:#d93025;',
       '  --lie-shadow:0 8px 28px rgba(31,35,41,0.16),0 0 1px rgba(31,35,41,0.12);',
       '  position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;',
       '  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif;',
@@ -280,11 +734,12 @@
       '  --lie-placeholder:#757880;',
       '  --lie-hover:rgba(255,255,255,0.09);',
       '  --lie-pressed:rgba(255,255,255,0.14);',
-      '  --lie-selected:rgba(76,136,255,0.18);',
-      '  --lie-primary:#4c88ff;',
+      '  --lie-selected:rgba(110,160,255,0.22);',
+      '  --lie-primary:#6ea0ff;',
       '  --lie-primary-fg:#ffffff;',
       '  --lie-yellow:#ffc60a;',
       '  --lie-green:#36b34a;',
+      '  --lie-danger:#ff7b72;',
       '  --lie-shadow:0 10px 32px rgba(0,0,0,0.46),0 0 1px rgba(255,255,255,0.14);',
       '}',
       '#' + PORTAL_ID + ' *{box-sizing:border-box;}',
@@ -338,6 +793,9 @@
       '  background:transparent;color:var(--lie-text);font-size:12px;outline:none;',
       '}',
       '#' + PORTAL_ID + ' .lie-add-input:focus{border-color:var(--lie-primary);}',
+      '#' + PORTAL_ID + ' textarea.lie-add-input{min-height:98px;line-height:1.5;resize:vertical;padding:7px 9px;}',
+      '#' + PORTAL_ID + ' .lie-hint.lie-import-hint{padding:2px 12px 6px;white-space:normal;color:var(--lie-green);}',
+      '#' + PORTAL_ID + ' .lie-hint.lie-error{color:var(--lie-danger);white-space:normal;padding:4px 4px 6px;}',
       '#' + PORTAL_ID + ' .lie-add-submit{',
       '  height:28px;padding:0 10px;border:0;border-radius:6px;background:var(--lie-primary);',
       '  color:var(--lie-primary-fg);font-size:12px;cursor:pointer;flex:0 0 auto;',
@@ -428,6 +886,21 @@
       '  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;',
       '  padding:36px 16px;text-align:center;color:var(--lie-muted);font-size:12px;flex:1;',
       '}',
+      '#' + PORTAL_ID + ' .lie-market-tools{display:flex;align-items:center;gap:4px;padding:4px 12px;flex:0 0 auto;}',
+      '#' + PORTAL_ID + ' .lie-market-tools .lie-hint{flex:1;}',
+      '#' + PORTAL_ID + ' .lie-market-source{display:inline-flex;align-items:center;gap:0;flex:0 0 auto;background:var(--lie-surface);border-radius:6px;padding-right:2px;}',
+      '#' + PORTAL_ID + ' .lie-market-source[data-active="true"]{background:var(--lie-selected);color:var(--lie-primary);}',
+      '#' + PORTAL_ID + ' .lie-market-source .lie-source{background:transparent;}',
+      '#' + PORTAL_ID + ' .lie-market-source .lie-btn{height:22px;padding:0 4px;display:inline-flex;align-items:center;justify-content:center;}',
+      '#' + PORTAL_ID + ' .lie-market-source[data-active="true"] .lie-btn{color:var(--lie-primary);}',
+      '#' + PORTAL_ID + ' .lie-sources>.lie-source:not([data-active="true"]){background:var(--lie-surface);}',
+      '#' + PORTAL_ID + ' .lie-pack{display:flex;align-items:center;gap:8px;padding:8px 4px;border-bottom:1px solid var(--lie-divider);cursor:pointer;}',
+      '#' + PORTAL_ID + ' .lie-pack:hover{background:var(--lie-hover);}',
+      '#' + PORTAL_ID + ' .lie-pack-cover{width:36px;height:36px;flex:0 0 36px;border-radius:8px;object-fit:cover;background:var(--lie-surface);display:grid;place-items:center;color:var(--lie-primary);}',
+      '#' + PORTAL_ID + ' .lie-pack-info{flex:1;min-width:0;font-size:12px;}',
+      '#' + PORTAL_ID + ' .lie-pack-title,#' + PORTAL_ID + ' .lie-pack-info .lie-hint{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '#' + PORTAL_ID + ' .lie-pack-badge{display:inline-block;padding:0 4px;border-radius:4px;background:var(--lie-surface);color:var(--lie-muted);font-size:10px;margin:2px 4px 1px 0;}',
+      '#' + PORTAL_ID + ' .lie-pack .lie-actions{gap:0;}',
       '#' + PORTAL_ID + ' .lie-toast{',
       '  position:fixed;left:50%;bottom:24px;transform:translateX(-50%);padding:6px 14px;',
       '  border-radius:8px;background:rgba(31,35,41,0.92);color:#fff;font-size:12px;',
@@ -586,7 +1059,7 @@
 
     function copyStickerImage(item, catalog, imgEl) {
       var urls = resolveImageUrls(item, catalog);
-      var src = (imgEl && imgEl.currentSrc) || urls.fallback || urls.primary;
+      var src = (imgEl && (!catalog._marketMedia || imgEl.naturalWidth) && imgEl.currentSrc) || urls.fallback || urls.primary;
       if (!src) {
         showToast('无法获取贴纸图片地址');
         return;
@@ -622,7 +1095,9 @@
         });
       }
 
-      fetch(src)
+      var options = catalog._marketMedia && resolvePackUrl(src)
+        ? { credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' } : undefined;
+      fetch(src, options)
         .then(function (r) {
           if (!r.ok) throw new Error('HTTP ' + r.status);
           return r.blob();
@@ -848,6 +1323,7 @@
       positionOverlay();
       if (fabEl) fabEl.classList.remove('lie-show');
       panelEl.classList.add('lie-open');
+      if (state.view === 'market') refreshMarkets(false);
       renderPanel();
     }
 
@@ -888,6 +1364,7 @@
       img.alt = fallbackText;
       img.loading = 'lazy';
       img.decoding = 'async';
+      if (catalog && catalog._marketMedia) img.referrerPolicy = 'no-referrer';
       img.src = urls.primary;
       if (urls.fallback && urls.fallback !== urls.primary) {
         img.onerror = function () {
@@ -896,6 +1373,15 @@
         };
       }
       return img;
+    }
+
+    function panelButton(label, className, onClick) {
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = className;
+      button.textContent = label;
+      button.addEventListener('click', onClick);
+      return button;
     }
 
     function renderPanel() {
@@ -912,33 +1398,22 @@
       var tabs = document.createElement('div');
       tabs.className = 'lie-tabs';
 
-      var favTab = document.createElement('button');
-      favTab.type = 'button';
-      favTab.className = 'lie-tab';
-      favTab.setAttribute('data-active', state.view === 'favorites' ? 'true' : 'false');
-      favTab.textContent = '★ 收藏' + (state.favorites.length ? ' · ' + state.favorites.length : '');
-      favTab.addEventListener('click', function () {
-        state.view = 'favorites';
-        state.shownLimit = PAGE_SIZE;
-        renderPanel();
-      });
-      tabs.appendChild(favTab);
-
-      if (state.catalogs.length > 0) {
-        var catTab = document.createElement('button');
-        catTab.type = 'button';
-        catTab.className = 'lie-tab';
-        catTab.setAttribute('data-active', state.view === 'catalog' ? 'true' : 'false');
-        catTab.textContent = '素材库';
-        catTab.addEventListener('click', function () {
-          state.view = 'catalog';
-          state.editing = false;
-          state.addingOpen = false;
+      [['favorites', '★ 收藏 (' + state.favorites.length + ')'], ['catalog', '已装词库'], ['market', '市场']].forEach(function (tab) {
+        var button = panelButton(tab[1], 'lie-tab', function () {
+          if (state.view !== tab[0]) {
+            state.editing = false;
+            state.addingOpen = false;
+            state.marketPreview = null;
+            state.activeGroupId = '';
+          }
+          state.view = tab[0];
           state.shownLimit = PAGE_SIZE;
+          if (state.view === 'market') refreshMarkets(false);
           renderPanel();
         });
-        tabs.appendChild(catTab);
-      }
+        button.setAttribute('data-active', String(state.view === tab[0]));
+        tabs.appendChild(button);
+      });
       topbar.appendChild(tabs);
 
       var actions = document.createElement('div');
@@ -949,7 +1424,7 @@
           var addBtn = document.createElement('button');
           addBtn.type = 'button';
           addBtn.className = 'lie-btn';
-          addBtn.textContent = '+ 添加';
+          addBtn.textContent = '+ 导入';
           addBtn.addEventListener('click', function () {
             state.addingOpen = !state.addingOpen;
             renderPanel();
@@ -1000,12 +1475,18 @@
       var searchWrap = document.createElement('div');
       searchWrap.className = 'lie-search-wrap';
       var searchInput = document.createElement('input');
-      searchInput.type = 'search';
+      searchInput.type = state.view === 'market' ? 'text' : 'search';
+      searchInput.setAttribute('role', 'searchbox');
       searchInput.className = 'lie-search';
-      searchInput.placeholder = state.view === 'favorites' ? '搜索已收藏表情…' : '搜索素材库表情…';
-      searchInput.value = state.query;
-      searchInput.addEventListener('input', function () {
-        state.query = searchInput.value;
+      var preview = state.view === 'market' && state.marketPreview;
+      var browsing = state.view === 'market' && !preview;
+      searchInput.placeholder = browsing ? '搜索词库名称、描述或标签…' : state.view === 'favorites' ? '搜索已收藏表情…' : '搜索素材库表情…';
+      searchInput.value = browsing ? state.marketQuery : preview ? preview.query : state.query;
+      searchInput.addEventListener('input', function (e) {
+        if (browsing) state.marketQuery = searchInput.value;
+        else if (preview) preview.query = searchInput.value;
+        else state.query = searchInput.value;
+        if (e && e.isComposing) return;
         state.shownLimit = PAGE_SIZE;
         renderPanel();
       });
@@ -1015,8 +1496,10 @@
       // 3. View body
       if (state.view === 'favorites') {
         renderFavoritesBody();
-      } else {
+      } else if (state.view === 'catalog') {
         renderCatalogBody();
+      } else {
+        renderMarketBody();
       }
 
       if (prevSearchFocus) {
@@ -1033,53 +1516,90 @@
       if (state.addingOpen && !state.editing) {
         var form = document.createElement('form');
         form.className = 'lie-add-form';
-        var input = document.createElement('input');
-        input.type = 'text';
+        var input = document.createElement('textarea');
         input.className = 'lie-add-input';
-        input.placeholder = '粘贴行内 key 或 key=名称（空格/逗号分隔）';
+        input.placeholder = '粘贴文档表情、表格、JSON 或行内 key';
+        input.setAttribute('aria-label', input.placeholder);
+        input.value = state.importDraft;
         var submit = document.createElement('button');
         submit.type = 'submit';
         submit.className = 'lie-add-submit';
-        submit.textContent = '添加';
+        submit.textContent = '导入';
+        var parsed;
+        var catalogButton = panelButton('导入为本地词库', 'lie-btn', async function () {
+          if (!parsed.catalog) return;
+          var cat = parsed.catalog;
+          if (state.localCatalogs.some(function (c) { return c.id === cat.id; })) {
+            showToast('已有同 ID 的本地词库，请先调整 JSON 中的 ID');
+            return;
+          }
+          await setInstalledCatalog(cat.id, cat, false);
+          clearImport();
+          state.view = 'catalog';
+          state.activeCatalogId = cat.id;
+          state.activeGroupId = '';
+          state.shownLimit = PAGE_SIZE;
+          renderPanel();
+          showToast('已导入本地词库');
+        });
+        var hint = document.createElement('div');
+        hint.className = 'lie-hint lie-import-hint';
+        hint.setAttribute('aria-live', 'polite');
+        function syncImport() {
+          state.importDraft = input.value;
+          parsed = parseEmojiImportInput(input.value);
+          catalogButton.hidden = !parsed.catalog;
+          catalogButton.style.display = parsed.catalog ? '' : 'none';
+          hint.textContent = state.importHint || (parsed.catalog ? '检测到完整词库，可导入到「已装词库」' : '');
+        }
+        function clearImport() {
+          state.importDraft = '';
+          state.importHint = '';
+          state.addingOpen = false;
+        }
+        input.addEventListener('input', function () { state.importHint = ''; syncImport(); });
+        input.addEventListener('paste', function (e) {
+          var html = e.clipboardData && e.clipboardData.getData('text/html');
+          if (!html) return;
+          var items = parseEmojiImportInput('', html).inlineItems;
+          if (!items.length) return;
+          e.preventDefault();
+          var lines = items.map(function (it) {
+            var label = /[\s,，;；|"\\]/.test(it.label) ? JSON.stringify(it.label) : it.label;
+            return it.key + '=' + label + (it.imageKey ? '|' + it.imageKey : '');
+          }).join('\n');
+          var start = input.selectionStart;
+          var end = input.selectionEnd;
+          if (start > 0 && input.value[start - 1] !== '\n') lines = '\n' + lines;
+          if (end < input.value.length && input.value[end] !== '\n') lines += '\n';
+          input.setRangeText(lines, start, end, 'end');
+          state.importHint = '已从剪贴板文档识别 ' + items.length + ' 个行内表情，点击「导入」即可收藏';
+          syncImport();
+        });
         form.appendChild(input);
         form.appendChild(submit);
+        form.appendChild(catalogButton);
         form.addEventListener('submit', function (e) {
           e.preventDefault();
-          var raw = input.value.trim();
-          if (!raw) return;
-          // Support pasting exported JSON directly
-          if (raw.charAt(0) === '{' || raw.charAt(0) === '[') {
-            try {
-              var parsed = JSON.parse(raw);
-              var arr = Array.isArray(parsed) ? parsed : parsed.items;
-              if (Array.isArray(arr)) {
-                var mergedJson = mergeFavorites(state.favorites, arr);
-                state.favorites = mergedJson.items;
-                saveFavoritesToStorage();
-                showToast(mergedJson.added ? '已导入 ' + mergedJson.added + ' 个收藏' : '没有新增表情');
-                state.addingOpen = false;
-                renderPanel();
-                return;
-              }
-            } catch (err) {}
-          }
-          var parsedKeys = parseKeysInput(raw);
-          if (!parsedKeys.entries.length) {
+          syncImport();
+          if (!parsed.inlineItems.length) {
             showToast(
-              parsedKeys.imageKeys.length
-                ? 'v2_/v3_ 图片 key 属于大贴纸，不能作为行内小表情收藏'
+              parsed.imageKeys.length
+                ? '贴纸不能作为行内表情收藏，请导入为词库'
                 : '请至少输入一个有效的行内表情 key'
             );
             return;
           }
-          var merged = mergeFavorites(state.favorites, parsedKeys.entries);
+          var merged = mergeFavorites(state.favorites, parsed.inlineItems);
           state.favorites = merged.items;
           saveFavoritesToStorage();
           showToast(merged.added ? '已收藏 ' + merged.added + ' 个表情' : '这些表情已在收藏中');
-          state.addingOpen = false;
+          clearImport();
           renderPanel();
         });
+        syncImport();
         panelEl.appendChild(form);
+        panelEl.appendChild(hint);
       }
 
       var q = state.query.trim().toLowerCase();
@@ -1096,7 +1616,7 @@
           var goBtn = document.createElement('button');
           goBtn.type = 'button';
           goBtn.className = 'lie-more';
-          goBtn.textContent = '去素材库挑表情';
+          goBtn.textContent = '去已装词库挑表情';
           goBtn.addEventListener('click', function () {
             state.view = 'catalog';
             renderPanel();
@@ -1163,7 +1683,7 @@
       if (!cat) {
         var empty = document.createElement('div');
         empty.className = 'lie-empty';
-        empty.textContent = '暂未配置本地素材库（可将 JSON 放入 ~/.lark-inline-emoji/catalogs/）';
+        empty.textContent = '暂无已装词库，可在「市场」安装或从「收藏」导入';
         panelEl.appendChild(empty);
         return;
       }
@@ -1190,7 +1710,19 @@
         })(state.catalogs[s]);
       }
       panelEl.appendChild(sourcesEl);
+      if (state.installedCatalogs.includes(cat)) {
+        var tools = document.createElement('div');
+        tools.className = 'lie-market-tools';
+        tools.appendChild(panelButton('卸载词库', 'lie-btn', async function () {
+          await setInstalledCatalog(cat.id, null);
+          showToast('已卸载词库');
+        }));
+        panelEl.appendChild(tools);
+      }
+      renderCatalogGrid(cat, false);
+    }
 
+    function renderCatalogGrid(cat, preview) {
       // Group strip
       if (cat.groups.length > 1) {
         var groupsEl = document.createElement('div');
@@ -1244,7 +1776,8 @@
         })(groupsEl);
       }
 
-      var matched = filterCatalogItems(cat, state.activeGroupId, state.query);
+      var query = preview ? state.marketPreview.query : state.query;
+      var matched = filterCatalogItems(cat, state.activeGroupId, query);
       var isInline = cat.kind === 'inline';
 
       // Meta row
@@ -1252,14 +1785,14 @@
       metaEl.className = 'lie-meta';
       var hintEl = document.createElement('span');
       hintEl.className = 'lie-hint';
-      hintEl.textContent = state.query.trim()
+      hintEl.textContent = query.trim()
         ? '共 ' + matched.length + ' 个结果'
         : isInline
         ? '点击直接插入 · 点星标收藏'
         : '点击复制贴纸图片 · ⌘V 粘贴发送';
       metaEl.appendChild(hintEl);
 
-      if (isInline && state.activeGroupId && matched.length > 0) {
+      if (isInline && (state.activeGroupId || (preview && cat.groups.length === 1)) && matched.length > 0) {
         var batchBtn = document.createElement('button');
         batchBtn.type = 'button';
         batchBtn.className = 'lie-batch';
@@ -1375,6 +1908,233 @@
       panelEl.appendChild(scroll);
     }
 
+    // Market names, labels and messages use textContent, never HTML interpolation.
+    function appendMarketText(parent, className, text, tag) {
+      var element = document.createElement(tag || 'div');
+      element.className = className;
+      element.textContent = text;
+      parent.appendChild(element);
+      return element;
+    }
+
+    function renderMarketBody() {
+      var tools = document.createElement('div');
+      tools.className = 'lie-market-tools';
+      panelEl.appendChild(tools);
+      var preview = state.marketPreview;
+      if (preview) {
+        tools.appendChild(panelButton('← 返回市场', 'lie-btn', function () {
+          state.marketPreview = null;
+          state.activeGroupId = '';
+          state.shownLimit = PAGE_SIZE;
+          renderPanel();
+        }));
+        appendMarketText(tools, 'lie-hint', preview.pack.name, 'strong');
+        if (preview.catalog) {
+          tools.appendChild(marketInstallButton(preview.pack));
+          renderCatalogGrid(preview.catalog, true);
+        } else {
+          appendMarketText(panelEl, 'lie-empty', preview.error || '正在加载词库…');
+        }
+        return;
+      }
+
+      tools.appendChild(panelButton('刷新', 'lie-btn', function () {
+        state.marketMessage = '';
+        refreshMarkets(true);
+        renderPanel();
+      }));
+      tools.appendChild(panelButton(state.marketForm ? '收起' : '+ 订阅链接', 'lie-btn', function () {
+        state.marketForm = !state.marketForm;
+        state.marketMessage = '';
+        renderPanel();
+      }));
+      appendMarketText(tools, 'lie-hint', state.marketMessage || (registryRequests.size ? '正在加载市场…' : ''))
+        .setAttribute('role', 'status');
+      if (state.marketForm) renderMarketForm();
+
+      var sources = document.createElement('div');
+      sources.className = 'lie-sources';
+      function sourceChip(url, label) {
+        var chip = panelButton(label, 'lie-source', function () {
+          state.activeMarket = url;
+          state.shownLimit = PAGE_SIZE;
+          renderPanel();
+        });
+        chip.setAttribute('data-active', String(state.activeMarket === url));
+        return chip;
+      }
+      sources.appendChild(sourceChip('', '全部市场'));
+      var q = state.marketQuery.trim().toLowerCase();
+      var packs = [];
+      var errors = [];
+      state.markets.forEach(function (source) {
+        var entry = registries.get(source.url) || {};
+        var registry = entry.registry;
+        var label = source.name || (registry && registry.name) || new URL(source.url).hostname;
+        var wrap = document.createElement('div');
+        wrap.className = 'lie-market-source';
+        wrap.setAttribute('data-active', String(state.activeMarket === source.url));
+        var chip = sourceChip(source.url, label);
+        chip.title = source.url;
+        wrap.appendChild(chip);
+        var copy = panelButton('', 'lie-btn', async function () {
+          try { await navigator.clipboard.writeText(source.url); showToast('已复制市场链接'); }
+          catch (e) { showToast('复制失败，请检查剪贴板权限'); }
+        });
+        copy.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.5"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg>';
+        copy.title = '复制市场链接';
+        copy.setAttribute('aria-label', '复制 ' + label + ' 链接');
+        wrap.appendChild(copy);
+        if (!source.builtin) {
+          var remove = panelButton('×', 'lie-btn', function () {
+            subscriptions = subscriptions.filter(function (it) { return it.url !== source.url; });
+            if (configuredMarkets.some(function (it) { return it && resolvePackUrl(it.url) === source.url; })) {
+              subscriptions.push({ url: source.url, removed: true });
+            }
+            writeStorage(MARKET_STORAGE_KEY, subscriptions);
+            syncMarketSources();
+            renderPanel();
+          });
+          remove.setAttribute('aria-label', '移除 ' + label);
+          wrap.appendChild(remove);
+        }
+        sources.appendChild(wrap);
+        if (state.activeMarket && state.activeMarket !== source.url) return;
+        if (entry.error && !registryRequests.has(source.url)) errors.push(label + '：' + entry.error);
+        if (registry) registry.packs.forEach(function (pack) {
+          if (!q || [pack.name, pack.description].concat(pack.tags).join(' ').toLowerCase().includes(q)) packs.push(pack);
+        });
+      });
+      panelEl.appendChild(sources);
+      var scroll = document.createElement('div');
+      scroll.className = 'lie-scroll';
+      errors.forEach(function (error) { appendMarketText(scroll, 'lie-hint lie-error', error).title = error; });
+      if (!packs.length) appendMarketText(scroll, 'lie-empty', registryRequests.size ? '正在加载索引…' : '没有匹配的市场词库');
+      packs.slice(0, state.shownLimit).forEach(function (pack) { scroll.appendChild(renderPackCard(pack)); });
+      if (packs.length > state.shownLimit) {
+        var more = document.createElement('div');
+        more.className = 'lie-more-wrap';
+        more.appendChild(panelButton('加载更多（' + state.shownLimit + '/' + packs.length + '）', 'lie-more', function () {
+          state.shownLimit += PAGE_SIZE;
+          renderPanel();
+        }));
+        scroll.appendChild(more);
+      }
+      panelEl.appendChild(scroll);
+    }
+
+    function renderMarketForm() {
+      var form = document.createElement('form');
+      form.className = 'lie-add-form';
+      var input = document.createElement('input');
+      input.className = 'lie-add-input';
+      input.placeholder = 'https://…/registry.json 或词库 JSON';
+      input.setAttribute('aria-label', '市场或词库链接');
+      input.value = state.marketInput;
+      input.addEventListener('input', function () { state.marketInput = input.value; });
+      var submit = document.createElement('button');
+      submit.type = 'submit';
+      submit.className = 'lie-add-submit';
+      submit.textContent = marketBusy ? '验证中…' : '订阅';
+      submit.disabled = marketBusy;
+      input.disabled = marketBusy;
+      form.appendChild(input);
+      form.appendChild(submit);
+      form.addEventListener('submit', async function (e) {
+        e.preventDefault();
+        if (marketBusy) return;
+        var url = resolvePackUrl(input.value);
+        if (!url) { showToast('请输入有效的 HTTPS 市场或词库链接'); return; }
+        if (registryRequests.has(url)) { showToast('正在加载该市场，请稍后再试'); return; }
+        marketBusy = true;
+        state.marketMessage = '';
+        renderPanel();
+        try {
+          var source = state.markets.find(function (it) { return it.url === url; }) || { url: url };
+          var registry = await fetchRegistry(source, true);
+          registries.set(url, { registry: registry });
+          if (!source.builtin) {
+            subscriptions = subscriptions.filter(function (it) { return it.url !== url; });
+            subscriptions.push({ url: url, name: source.name || registry.name });
+            writeStorage(MARKET_STORAGE_KEY, subscriptions);
+          }
+          state.activeMarket = url;
+          state.marketForm = false;
+          state.marketInput = '';
+          state.marketQuery = '';
+          state.shownLimit = PAGE_SIZE;
+          syncMarketSources();
+          showToast('订阅成功');
+        } catch (err) {
+          state.marketMessage = err.message;
+          showToast(err.message);
+        } finally {
+          marketBusy = false;
+          renderMarketIfOpen();
+        }
+      });
+      panelEl.appendChild(form);
+    }
+
+    function marketInstallButton(pack) {
+      var installed = state.catalogs.find(function (cat) { return cat.id === pack.id; });
+      var local = installed && !installed._marketInstalled;
+      var button = panelButton(installing.has(pack.id) ? '处理中…' : installed ? '已装' : '安装', 'lie-btn', async function (e) {
+        e.stopPropagation();
+        if (installing.has(pack.id)) return;
+        installing.add(pack.id);
+        renderMarketIfOpen();
+        try {
+          await installedReady;
+          var current = state.catalogs.find(function (cat) { return cat.id === pack.id; });
+          if (current && !current._marketInstalled) return;
+          await setInstalledCatalog(pack.id, current ? null : await loadMarketPack(pack), true);
+          showToast(current ? '已卸载词库' : '已安装到「已装词库」');
+        } catch (err) { showToast(err.message); }
+        finally { installing.delete(pack.id); renderMarketIfOpen(); }
+      });
+      button.disabled = Boolean(local) || installing.has(pack.id);
+      button.title = local ? '本地已有同 ID 词库' : installed ? '点击卸载词库' : '安装词库';
+      if (installed) button.setAttribute('data-done', 'true');
+      return button;
+    }
+
+    function renderPackCard(pack) {
+      var card = document.createElement('div');
+      card.className = 'lie-pack';
+      async function open() {
+        var preview = { pack: pack, query: '' };
+        state.marketPreview = preview;
+        state.activeGroupId = '';
+        state.shownLimit = PAGE_SIZE;
+        renderPanel();
+        try { preview.catalog = await loadMarketPack(pack); }
+        catch (err) { preview.error = err.message; }
+        if (state.marketPreview === preview) renderMarketIfOpen();
+      }
+      card.addEventListener('click', open);
+      if (pack.coverUrl) {
+        var image = document.createElement('img');
+        image.className = 'lie-pack-cover';
+        image.loading = 'lazy';
+        image.alt = '';
+        image.referrerPolicy = 'no-referrer';
+        image.src = pack.coverUrl;
+        card.appendChild(image);
+      } else appendMarketText(card, 'lie-pack-cover', '✦', 'span');
+      var info = appendMarketText(card, 'lie-pack-info', '');
+      appendMarketText(info, 'lie-pack-title', pack.name, 'strong').title = pack.name;
+      appendMarketText(info, 'lie-pack-badge', pack.kind === 'inline' ? '行内' : '贴纸', 'span');
+      if (pack.scope === 'tenant') appendMarketText(info, 'lie-pack-badge', '同租户', 'span');
+      if (pack.count != null) appendMarketText(info, 'lie-pack-badge', pack.count + ' 项', 'span');
+      if (pack.description) appendMarketText(info, 'lie-hint', pack.description).title = pack.description;
+      var actions = appendMarketText(card, 'lie-actions', '');
+      actions.appendChild(panelButton('预览/发送', 'lie-btn', function (e) { e.stopPropagation(); open(); }));
+      actions.appendChild(marketInstallButton(pack));
+      return card;
+    }
+
     function escapeHtml(s) {
       return String(s || '')
         .replace(/&/g, '&amp;')
@@ -1389,7 +2149,7 @@
         var total = 0;
         for (var i = 0; i < state.catalogs.length; i++) total += state.catalogs[i].items.length;
         var api = window.__LARK_INLINE_EMOJI__ || {};
-        api.version = '0.2.1';
+        api.version = '0.3.0';
         api.state = state;
         api.favoritesCount = state.favorites.length;
         api.catalogsCount = state.catalogs.length;
@@ -1407,13 +2167,18 @@
       if (!data || typeof data !== 'object') return;
       if (!isLive && state.liveApplied) return;
       if (isLive) state.liveApplied = true;
+      if (Array.isArray(data.markets)) {
+        configuredMarkets = data.markets;
+        syncMarketSources();
+      }
       if (Array.isArray(data.catalogs)) {
         var expanded = [];
         for (var i = 0; i < data.catalogs.length; i++) {
           var c = expandCatalog(data.catalogs[i]);
           if (c) expanded.push(c);
         }
-        state.catalogs = expanded;
+        state.localCatalogs = expanded;
+        mergeInstalledCatalogs();
       }
       if (Array.isArray(data.favorites) && data.favorites.length > 0) {
         var prevDigest = '';
@@ -1448,6 +2213,16 @@
 
     function bootData() {
       state.favorites = loadFavoritesFromStorage();
+      var markets = window.__LARK_INLINE_EMOJI_MARKETS__;
+      configuredMarkets = Array.isArray(markets) ? markets : [];
+      var savedMarkets = readStorage(MARKET_STORAGE_KEY);
+      subscriptions = Array.isArray(savedMarkets) ? savedMarkets.filter(Boolean) : [];
+      syncMarketSources();
+      installedReady = marketStorage('installed', 'catalogs').then(function (saved) {
+        state.installedCatalogs = Array.isArray(saved) ? saved : [];
+        mergeInstalledCatalogs();
+        if (state.open && state.view !== 'favorites') renderPanel();
+      });
       syncDebugHandle();
       var b64 = window.__LARK_INLINE_EMOJI_DATA_GZ__;
       if (b64) {
@@ -1630,7 +2405,7 @@
       bootData();
       var ctrl = attachListeners();
       window.__LARK_INLINE_EMOJI__ = {
-        version: '0.2.1',
+        version: '0.3.0',
         state: state,
         open: openOverlay,
         close: closeOverlay,
@@ -1647,9 +2422,15 @@
       syncDebugHandle();
     }
 
+    window.__LARK_INLINE_EMOJI_UTILS__ = {
+      parseEmojiImportInput: parseEmojiImportInput,
+      normalizeRemoteCatalog: normalizeRemoteCatalog,
+      parseMarketRegistry: parseMarketRegistry,
+      resolvePackUrl: resolvePackUrl,
+    };
     if (TEST_MODE) {
       window.__LARK_INLINE_EMOJI_START__ = start;
-      window.__LARK_INLINE_EMOJI_UTILS__ = {
+      Object.assign(window.__LARK_INLINE_EMOJI_UTILS__, {
         cleanLabel: cleanLabel,
         parseKeysInput: parseKeysInput,
         normalizeFavorite: normalizeFavorite,
@@ -1657,7 +2438,7 @@
         resolveImageUrls: resolveImageUrls,
         expandCatalog: expandCatalog,
         filterCatalogItems: filterCatalogItems,
-      };
+      });
       return;
     }
 

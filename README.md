@@ -76,6 +76,9 @@ AI 会自动按 [`SKILL.md`](SKILL.md) 执行并在完成后用真实日志验�
   - 只需把 `.json` 放入 `~/.lark-inline-emoji/catalogs/`（完全隔离在 Git 仓库之外）。
   - **行内表情库（`kind: "inline"`）**：5 列紧凑网格，点击即插入，角标星号一键收藏，分组筛选条带渐变过渡与「收藏本组」。
   - **大贴纸素材库（`kind: "sticker-image"`）**：4 列缩略图浏览，点击复制 PNG 图像到剪贴板，直接在聊天框 `⌘V` 发送；支持通过 `live-data.json` 热加载数千条素材，不占预加载包体积。
+- **三栏切换：`★ 收藏` / `已装词库` / `市场`**
+  - 「市场」内置「公开表情市场」，也可以订阅支持 CORS 的 HTTPS 市场索引或单个 JSON 词库。可直接预览、插入表情或复制贴纸，不必先安装。
+  - 点击「安装」后词库进入「已装词库」，可单独卸载；缓存留在桌面端，支持离线打开已缓存的词库。
 - **聊天记录右键一键收藏**
   - 在任意聊天消息中的行内表情（`[data-lark-emoji-key]`）上右键，弹出轻量 `★ 收藏行内表情` 胶囊按钮，不干扰飞书原生右键菜单。
 - **原生外观 & 无侵入隔离**
@@ -112,7 +115,7 @@ python3 tools/install.py --install-cli --install-watcher
 | 关闭面板 | 按 **`Esc`** 或点击面板外部区域 |
 | 连续插入行内表情 | 在「收藏」或「行内素材库」中连续点击表情，自动按从左到右顺序插入输入框并保持焦点 |
 | 收藏聊天里的行内表情 | 在聊天记录里的行内小表情上 **右键** → 点击 **`★ 收藏行内表情`** |
-| 手动添加 / 批量导入 | 面板内输入行内 Key（每行一条，支持 `7000000000000000001=思考猫`），或使用 JSON 导出/导入 |
+| 手动添加 / 批量导入 | 「收藏」→「+ 导入」：直接粘贴飞书文档、Wiki 或聊天中复制的表情、表格、JSON 或 `key=名称`；完整词库 JSON 可选「导入为本地词库」 |
 | 发送贴纸素材库图片 | 切换到贴纸库 Tab → 点击任意贴纸自动复制 PNG → 在聊天输入框按 **`⌘V`** 粘贴发送 |
 
 ---
@@ -124,7 +127,8 @@ python3 tools/install.py --install-cli --install-watcher
 ```text
 ~/.lark-inline-emoji/
 ├── favorites.json          # 初始收藏种子（会与飞书 localStorage 自动去重合并）
-├── catalogs/               # 你的自定义素材库 JSON（支持多个文件）
+├── markets.json            # CLI 配置的 HTTPS 市场或词库链接
+├── catalogs/               # 自定义素材库 JSON 或 TSV / CSV / Markdown 表格
 │   └── .cache/             # remoteUrl 远端素材库的本地 24h 缓存
 ├── live-data.json          # 全量运行时数据（供飞书内 file:// 热加载）
 ├── live-data.stamp         # 变更戳（供热加载增量检测）
@@ -137,8 +141,12 @@ python3 tools/install.py --install-cli --install-watcher
 ```bash
 cd ~/.local/src/lark-inline-emoji
 
-# 导入一个或多个素材库 JSON（自动拷贝到 ~/.lark-inline-emoji/catalogs/ 并重建索引）
+# 导入一个或多个素材库 JSON / 表格（自动拷贝到 ~/.lark-inline-emoji/catalogs/ 并重建索引）
 python3 tools/install.py --add-catalog /path/to/my-inline-catalog.json --reapply-all
+python3 tools/install.py --add-catalog /path/to/exported-emoji-table.tsv --reapply-all
+
+# 若远端 JSON 链接未开启 CORS，也可用 --data-only 由本机 Python 拉取并热更新 live-data.json（无需重注或重启飞书）：
+lark-reinject --data-only --add-catalog https://stickers.example.com/api/emojis
 
 # 导入初始收藏列表（自动拷贝到 ~/.lark-inline-emoji/favorites.json）
 python3 tools/install.py --import-favorites /path/to/favorites.json --reapply-all
@@ -150,6 +158,25 @@ python3 tools/install.py --import-favorites /path/to/favorites.json --reapply-al
 - 贴纸素材库（`kind: "sticker-image"`，支持本地 `groups` 或 `remoteUrl`）：见 [`examples/sticker-catalog.example.json`](examples/sticker-catalog.example.json)
 
 > **两套体系区别**：飞书行内小表情（`tag=10`）使用数字或短英文 Key（如 `DULLSTARE`、`7000000000000000001`），可与文字同行混排；而 `v2_` / `v3_` / `img_` 开头的是贴纸图片资源 Key，只能用于贴纸库复制发送，不能作为行内表情 Key。
+
+粘贴文档或聊天中的富文本表情时，导入框会提示识别数量。表格支持 TSV、CSV、Markdown，推荐加 `名称` / `key` / `imageKey` 表头以区分英文名称和表情码。`思考猫 | 7000000000000000001 | v3_cat` 中，数字是行内码，`v3_cat` 只是用于显示的图片键。通过面板导入的词库保存在当前桌面端的 IndexedDB，不会写入 `catalogs/`。
+
+### 订阅或构建静态市场
+
+在「市场」→「+ 订阅链接」粘贴索引或单词库 HTTPS URL，也可通过 CLI 管理本机配置（不修改应用包、不重启；已运行的 v0.3.0 通过 live-data 热加载）：
+
+```bash
+python3 tools/install.py --add-market https://market.example.com/registry.json
+python3 tools/install.py --list-markets
+python3 tools/install.py --remove-market https://market.example.com/registry.json
+
+python3 tools/market_builder.py --input-dir /path/to/catalogs --out-dir /path/to/static-market \
+  --market-id example --market-name '示例表情市场' --scope public --max-pack-items 300 --no-network
+```
+
+- CLI 配置和「市场」里的本地订阅分别保存；CLI 移除只修改 `markets.json`。页面「刷新」会重新请求市场索引，不会卸载本地词库。
+- 构建器接受标准词库、`remoteUrl`、旧版 `emojiData` JSON 和导出的表格，生成 [`registry.json`](examples/registry.example.json) 与 `packs/<id>.json`。默认每包最多 300 项，优先按分组拆分，单组超过上限时才切组。`--no-network` 仅使用本地文件和缓存，缺失来源时报错。
+- 将产物放到 HTTPS 静态站点，允许桌面端跨域读取 JSON（公开市场可用 `Access-Control-Allow-Origin: *`）。`_headers` 仅在支持该文件的托管服务生效；其他服务需自行配置响应头。`tenant` 只显示「同租户」标记，不提供访问控制；不要把私有词库发布到公开站点。
 
 ---
 
@@ -234,8 +261,9 @@ tail -n 3000 "$LOG" | grep -a -E "lark-api-injected|RunScript|SyntaxError" | tai
 │   ├── asar_patch.py         # 零依赖 ASAR 增量补丁器（Marker 隔离 + 640 KiB 硬护栏）
 │   ├── catalog_builder.py    # 词库归一化 + 48 KiB 精简内嵌 + live-data.json 构建器
 │   ├── install.py            # 主安装 / 卸载 / 联动重注 / CLI 生成器
+│   ├── market_builder.py     # 从词库及表格生成静态市场索引与分片
 │   └── watch.py              # macOS LaunchAgent 自动更新监控与自愈
-├── examples/                 # 行内表情库与贴纸素材库 JSON 模板
+├── examples/                 # 行内表情库、贴纸素材库与市场索引 JSON 模板
 └── tests/                    # Python unittest + Node 内置测试套件
 ```
 

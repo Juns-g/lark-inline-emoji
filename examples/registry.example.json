@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "id": "example-market",
+  "name": "Example Emoji Market",
+  "description": "A small example market for inline emojis and stickers.",
+  "updatedAt": "2026-01-01T00:00:00Z",
+  "packs": [
+    {
+      "id": "my-inline-pack",
+      "name": "My Inline Emojis",
+      "description": "Everyday expressions for your chat composer.",
+      "kind": "inline",
+      "scope": "public",
+      "count": 2,
+      "tags": ["everyday", "inline"],
+      "coverUrl": "https://cdn.example.com/inline-cover.png",
+      "version": "1",
+      "packUrl": "packs/my-inline-pack.json"
+    }
+  ]
+}

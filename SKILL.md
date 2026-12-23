@@ -57,11 +57,16 @@ If step 3 fails with `Permission denied` / `Operation not permitted`:
 
 Before importing a user-supplied JSON file, verify whether its items are inline keys (`kind: "inline"`) or image keys (`kind: "sticker-image"`). See `examples/inline-catalog.example.json` and `examples/sticker-catalog.example.json`.
 
+In v0.3.0 the tabs are `★ 收藏`, `已装词库`, and `市场`. In Favorites, use `+ 导入` and paste rich emoji content from Feishu Docs, Wiki or chats, or paste TSV/CSV/Markdown tables, JSON, or plain keys. For tables, prefer `label`, `key`, and `imageKey` headers. A full catalog can also be saved to `已装词库` via `导入为本地词库` without reinstalling the plugin.
+
 ```bash
 cd ~/.local/src/lark-inline-emoji
 
-# Import one or more local catalogs (copied to ~/.lark-inline-emoji/catalogs/)
+# Import one or more local catalogs or non-CORS HTTPS JSON URLs (copied to ~/.lark-inline-emoji/catalogs/)
 python3 tools/install.py --add-catalog /path/to/inline-catalog.json --reapply-all
+python3 tools/install.py --add-catalog /path/to/emoji-table.tsv --reapply-all
+# Or hot-reload live-data.json without patching or restarting Lark (works for non-CORS HTTPS JSON feeds):
+lark-reinject --data-only --add-catalog https://stickers.example.com/api/emojis
 
 # Import seed favorites (copied to ~/.lark-inline-emoji/favorites.json)
 python3 tools/install.py --import-favorites /path/to/favorites.json --reapply-all
@@ -70,6 +75,20 @@ python3 tools/install.py --import-favorites /path/to/favorites.json --reapply-al
 Notes:
 - Remote catalogs using `"remoteUrl": "https://..."` are cached for 24 hours in `~/.lark-inline-emoji/catalogs/.cache/`. Pass `--no-network` to rebuild offline from cache.
 - Large catalogs (for example, thousands of stickers) are automatically served via `file://~/.lark-inline-emoji/live-data.json` + `live-data.stamp` hot-reload without bloating `lark-api.asar`.
+
+### Subscribe to or build a market
+
+`市场` includes the built-in `公开表情市场`. Use `+ 订阅链接` for an HTTPS registry, catalog, or legacy `emojiData` JSON. `预览/发送` works before installation; installed packs appear under `已装词库` and are stored in the desktop client's cache. Use `刷新` to re-fetch indexes.
+
+```bash
+python3 tools/install.py --add-market https://market.example.com/registry.json
+python3 tools/install.py --list-markets
+python3 tools/install.py --remove-market https://market.example.com/registry.json
+python3 tools/market_builder.py --input-dir /path/to/catalogs --out-dir /path/to/market \
+  --market-id example --market-name 'Example Market' --scope public --no-network
+```
+
+Market configuration writes `markets.json` and rebuilds live data without patching Lark. The builder outputs `registry.json` and `packs/`, with a 300-item cap per pack by default. Serve those files as JSON over HTTPS with CORS headers; see `examples/registry.example.json`. `tenant` is a display badge, not authorization. Keep private packs off public hosting.
 
 ---
 
