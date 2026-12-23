@@ -88,7 +88,7 @@ python3 tools/market_builder.py --input-dir /path/to/catalogs --out-dir /path/to
   --market-id example --market-name 'Example Market' --scope public --no-network
 ```
 
-Market configuration writes `markets.json` and rebuilds live data without patching Lark. The builder outputs `registry.json` and `packs/`, with a 300-item cap per pack by default. Serve those files as JSON over HTTPS with CORS headers; see `examples/registry.example.json`. `tenant` is a display badge, not authorization. Keep private packs off public hosting.
+Market configuration writes `markets.json` and rebuilds live data without patching Lark. The builder outputs `registry.json` and `packs/`, with a 300-item cap per pack by default, and emits `probeKeys` on `tenant`-scoped inline packs so the desktop plugin automatically hides packs the current Feishu account cannot send via `im.v1.GetEmojisRequest`. Serve those files as JSON over HTTPS with CORS headers; see `examples/registry.example.json`. Keep private packs off public hosting.
 
 ---
 

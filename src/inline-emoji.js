@@ -133,16 +133,15 @@
       } else if (item.imageKey) {
         primary = 'native-resource://sdk/image?key=' + encodeURIComponent(item.imageKey);
       }
-      if (catalog && item.imageKey) {
-        var base = REACTION_FILENAME.test(item.imageKey) ? catalog.reactionCdnBase : catalog.cdnBase;
+      if (item.imageKey) {
+        var isReactionFile = REACTION_FILENAME.test(item.imageKey);
+        var base = catalog
+          ? (isReactionFile ? catalog.reactionCdnBase : catalog.cdnBase)
+          : (isReactionFile ? REACTION_BASE : (/^v[23]_/i.test(item.imageKey) ? CDN_BASE : ''));
         if (base) {
           var cdn = base + encodeURIComponent(item.imageKey);
-          if (catalog.kind === 'sticker-image') {
-            // Sticker catalogs may not exist in local Lark SDK cache yet; try SDK first, fallback to CDN
-            fallback = cdn;
-          } else if (!primary) {
-            primary = cdn;
-          }
+          if (!primary) primary = cdn;
+          else if (!fallback && cdn !== primary) fallback = cdn;
         }
       }
       return { primary: primary, fallback: fallback };
@@ -302,10 +301,15 @@
         var seen = new Set();
         var packs = raw.packs.reduce(function (out, p) {
           if (!p || typeof p.id !== 'string' || !SAFE_ID.test(p.id) || typeof p.name !== 'string' || !p.name.trim() || seen.has(p.id)) return out;
-          var url = resolvePackUrl(p.packUrl, registryUrl);
+          var url = resolvePackUrl(p.packUrl || p.url, registryUrl);
           if (!url || (p.kind && !['inline', 'sticker-image'].includes(p.kind))) return out;
           seen.add(p.id);
+          var probeKeys = Array.isArray(p.probeKeys)
+            ? p.probeKeys.map(function (k) { return String(k || '').trim(); })
+              .filter(function (k) { return INLINE_KEY.test(k) && !IMAGE_ASSET_KEY.test(k); }).slice(0, 8)
+            : [];
           out.push({ id: p.id, name: p.name, description: cleanLabel(p.description), scope: p.scope,
+            probeKeys: probeKeys,
             kind: p.kind || 'inline', count: Number.isSafeInteger(p.count) && p.count >= 0 ? p.count : null,
             tags: Array.isArray(p.tags) ? p.tags.filter(function (tag) { return typeof tag === 'string'; }) : [],
             coverUrl: resolvePackUrl(p.coverUrl, registryUrl), version: String(p.version || ''), packUrl: url });
@@ -317,8 +321,13 @@
       var cat = normalizeRemoteCatalog(raw, registryUrl);
       if (!cat) return null;
       var desc = cleanLabel(raw.description);
+      var singleProbes = Array.isArray(raw.probeKeys)
+        ? raw.probeKeys.map(function (k) { return String(k || '').trim(); })
+          .filter(function (k) { return INLINE_KEY.test(k) && !IMAGE_ASSET_KEY.test(k); }).slice(0, 8)
+        : [];
       return { id: cat.id, name: cat.name, description: desc, packs: [{ id: cat.id, name: cat.name, description: desc,
-        kind: cat.kind, scope: raw.scope, count: cat.items.length, coverUrl: resolvePackUrl(raw.coverUrl, registryUrl),
+        kind: cat.kind, scope: raw.scope, probeKeys: singleProbes, count: cat.items.length,
+        coverUrl: resolvePackUrl(raw.coverUrl, registryUrl),
         tags: Array.isArray(raw.tags) ? raw.tags.filter(function (tag) { return typeof tag === 'string'; }) : [],
         version: String(raw.version || ''), packUrl: registryUrl, catalog: cat }] };
     }
@@ -472,6 +481,7 @@
       importHint: '',
       open: false,
       view: 'favorites',
+      userSelectedTab: false,
       editing: false,
       addingOpen: false,
       query: '',
@@ -486,9 +496,14 @@
       liveInFlight: false,
       liveApplied: false,
       lastLiveError: '',
+      lastProbeError: '',
     };
 
-    // ---------- Market persistence and lazy fetch ----------
+    // ---------- Market persistence, SDK permission probe, and lazy fetch ----------
+    var EMOJI_PROBE_CMD = '4140|im.v1.GetEmojisRequest|im.v1.GetEmojisResponse|1|GET_EMOJIS';
+    var REGISTRY_CACHE_TTL_MS = 10 * 60 * 1000;
+    var probeCache = Object.create(null);
+    var probePending = new Set();
     var configuredMarkets = [];
     var subscriptions = [];
     var registries = new Map();
@@ -623,6 +638,7 @@
           var response = await fetchMarketJson(urls[i], force);
           var registry = parseMarketRegistry(response.data, response.url);
           if (!registry) throw new Error('JSON 不是有效的市场索引或词库');
+          registry.fetchedAt = Date.now();
           await marketStorage('packs', 'registry:' + source.url, registry);
           return registry;
         } catch (e) { lastError = e; }
@@ -634,18 +650,95 @@
       if (state.open && state.view === 'market') renderPanel();
     }
 
+    function getSdkCall() {
+      try {
+        var api = window.LarkAPI;
+        if (api && api.transport && typeof api.transport.callSdkApi === 'function') {
+          return api.transport.callSdkApi.bind(api.transport);
+        }
+      } catch (e) {}
+      return null;
+    }
+
+    function collectProbeKeys(registry) {
+      var out = [];
+      if (!registry || !Array.isArray(registry.packs)) return out;
+      registry.packs.forEach(function (pack) {
+        if (pack && pack.scope === 'tenant' && Array.isArray(pack.probeKeys)) {
+          pack.probeKeys.forEach(function (k) {
+            if (k && probeCache[k] === undefined && !probePending.has(k) && out.indexOf(k) === -1) out.push(k);
+          });
+        }
+      });
+      return out;
+    }
+
+    function probeEmojiKeys(keys) {
+      var batch = (keys || []).filter(function (k) {
+        return k && probeCache[k] === undefined && !probePending.has(k);
+      });
+      if (!batch.length) return Promise.resolve();
+      var callSdk = getSdkCall();
+      if (!callSdk) {
+        batch.forEach(function (k) { probeCache[k] = false; });
+        return Promise.resolve();
+      }
+      batch.forEach(function (k) { probePending.add(k); });
+      return Promise.resolve().then(function () {
+        return callSdk(EMOJI_PROBE_CMD, { triggerKeys: batch }, { parentContextId: '', collectTrace: false });
+      }).then(function (res) {
+        var payload = (res && res.data && typeof res.data === 'object') ? res.data : res;
+        var emojisMap = (payload && (payload.emojis || payload.emojiResources)) || {};
+        batch.forEach(function (k) {
+          var entry = emojisMap && Object.prototype.hasOwnProperty.call(emojisMap, k) ? emojisMap[k] : null;
+          probeCache[k] = Boolean(entry && typeof entry === 'object' && !entry.isDeleted &&
+            (entry.imageKey || entry.text || Object.keys(entry).length > 0));
+        });
+        state.lastProbeError = '';
+      }).catch(function (err) {
+        state.lastProbeError = err && err.message ? err.message : String(err || 'probe failed');
+      }).finally(function () {
+        batch.forEach(function (k) { probePending.delete(k); });
+        syncDebugHandle();
+        renderMarketIfOpen();
+      });
+    }
+
+    function isPackPermitted(pack) {
+      if (!pack || pack.scope !== 'tenant' || !Array.isArray(pack.probeKeys) || !pack.probeKeys.length) return true;
+      return pack.probeKeys.some(function (k) { return probeCache[k] === true; });
+    }
+
     function refreshMarkets(force) {
+      if (force) {
+        Object.keys(probeCache).forEach(function (k) { delete probeCache[k]; });
+      }
       state.markets.forEach(function (source) {
-        if ((!force && registries.has(source.url)) || registryRequests.has(source.url)) return;
+        if ((!force && registries.has(source.url)) || registryRequests.has(source.url)) {
+          var existing = registries.get(source.url);
+          if (existing && existing.registry) probeEmojiKeys(collectProbeKeys(existing.registry));
+          return;
+        }
         var cacheKey = 'registry:' + source.url;
         var request = (async function () {
+          var cached = null;
           try {
-            var cached = !force && await marketStorage('packs', cacheKey);
-            registries.set(source.url, { registry: cached || await fetchRegistry(source, force) });
+            cached = !force ? await marketStorage('packs', cacheKey) : null;
+            if (cached) {
+              registries.set(source.url, { registry: cached });
+              probeEmojiKeys(collectProbeKeys(cached));
+              renderMarketIfOpen();
+              var freshEnough = typeof cached.fetchedAt === 'number' && (Date.now() - cached.fetchedAt) < REGISTRY_CACHE_TTL_MS;
+              if (freshEnough) return;
+            }
+            var live = await fetchRegistry(source, force);
+            registries.set(source.url, { registry: live });
+            probeEmojiKeys(collectProbeKeys(live));
           } catch (e) {
             var previous = registries.get(source.url);
-            var registry = (previous && previous.registry) || await marketStorage('packs', cacheKey);
-            registries.set(source.url, { registry: registry, error: e.message });
+            var registry = (previous && previous.registry) || cached || await marketStorage('packs', cacheKey);
+            registries.set(source.url, { registry: registry, error: cached ? '' : e.message });
+            if (registry) probeEmojiKeys(collectProbeKeys(registry));
           }
         })();
         registryRequests.set(source.url, request);
@@ -1311,12 +1404,18 @@
       fabEl.classList.add('lie-show');
     }
 
-    function openOverlay() {
+    function openOverlay(preferredView) {
       ensurePortal();
       var nativePanel = findNativeEmojiPanel();
       if (nativePanel) {
         state.lastPanel = nativePanel;
         state.lastPanelHooks = findPanelHooks(nativePanel);
+      }
+      if (preferredView === 'favorites' || preferredView === 'catalog' || preferredView === 'market') {
+        state.view = preferredView;
+        state.userSelectedTab = true;
+      } else if (!TEST_MODE && !state.userSelectedTab && state.favorites.length === 0 && state.catalogs.length === 0) {
+        state.view = 'market';
       }
       syncTheme();
       state.open = true;
@@ -1407,6 +1506,7 @@
             state.activeGroupId = '';
           }
           state.view = tab[0];
+          state.userSelectedTab = true;
           state.shownLimit = PAGE_SIZE;
           if (state.view === 'market') refreshMarkets(false);
           renderPanel();
@@ -1612,15 +1712,26 @@
         var empty = document.createElement('div');
         empty.className = 'lie-empty';
         empty.textContent = q ? '没有匹配的收藏表情' : '暂无收藏的行内表情';
-        if (!q && state.catalogs.length > 0) {
+        if (!q) {
           var goBtn = document.createElement('button');
           goBtn.type = 'button';
           goBtn.className = 'lie-more';
-          goBtn.textContent = '去已装词库挑表情';
-          goBtn.addEventListener('click', function () {
-            state.view = 'catalog';
-            renderPanel();
-          });
+          if (state.catalogs.length > 0) {
+            goBtn.textContent = '去已装词库挑表情';
+            goBtn.addEventListener('click', function () {
+              state.view = 'catalog';
+              state.userSelectedTab = true;
+              renderPanel();
+            });
+          } else {
+            goBtn.textContent = '去表情包市场挑表情';
+            goBtn.addEventListener('click', function () {
+              state.view = 'market';
+              state.userSelectedTab = true;
+              refreshMarkets(false);
+              renderPanel();
+            });
+          }
           empty.appendChild(goBtn);
         }
         panelEl.appendChild(empty);
@@ -1949,7 +2060,7 @@
         state.marketMessage = '';
         renderPanel();
       }));
-      appendMarketText(tools, 'lie-hint', state.marketMessage || (registryRequests.size ? '正在加载市场…' : ''))
+      appendMarketText(tools, 'lie-hint', state.marketMessage || (registryRequests.size ? '正在加载市场…' : probePending.size ? '正在检测当前账号可用表情包…' : ''))
         .setAttribute('role', 'status');
       if (state.marketForm) renderMarketForm();
 
@@ -2003,6 +2114,7 @@
         if (state.activeMarket && state.activeMarket !== source.url) return;
         if (entry.error && !registryRequests.has(source.url)) errors.push(label + '：' + entry.error);
         if (registry) registry.packs.forEach(function (pack) {
+          if (!isPackPermitted(pack)) return;
           if (!q || [pack.name, pack.description].concat(pack.tags).join(' ').toLowerCase().includes(q)) packs.push(pack);
         });
       });
@@ -2054,6 +2166,7 @@
           var source = state.markets.find(function (it) { return it.url === url; }) || { url: url };
           var registry = await fetchRegistry(source, true);
           registries.set(url, { registry: registry });
+          probeEmojiKeys(collectProbeKeys(registry));
           if (!source.builtin) {
             subscriptions = subscriptions.filter(function (it) { return it.url !== url; });
             subscriptions.push({ url: url, name: source.name || registry.name });
@@ -2126,7 +2239,9 @@
       var info = appendMarketText(card, 'lie-pack-info', '');
       appendMarketText(info, 'lie-pack-title', pack.name, 'strong').title = pack.name;
       appendMarketText(info, 'lie-pack-badge', pack.kind === 'inline' ? '行内' : '贴纸', 'span');
-      if (pack.scope === 'tenant') appendMarketText(info, 'lie-pack-badge', '同租户', 'span');
+      if (pack.scope === 'tenant') {
+        appendMarketText(info, 'lie-pack-badge', (pack.probeKeys && pack.probeKeys.length) ? '本租户可用' : '同租户', 'span');
+      }
       if (pack.count != null) appendMarketText(info, 'lie-pack-badge', pack.count + ' 项', 'span');
       if (pack.description) appendMarketText(info, 'lie-hint', pack.description).title = pack.description;
       var actions = appendMarketText(card, 'lie-actions', '');
@@ -2149,7 +2264,7 @@
         var total = 0;
         for (var i = 0; i < state.catalogs.length; i++) total += state.catalogs[i].items.length;
         var api = window.__LARK_INLINE_EMOJI__ || {};
-        api.version = '0.3.0';
+        api.version = '0.3.1';
         api.state = state;
         api.favoritesCount = state.favorites.length;
         api.catalogsCount = state.catalogs.length;
@@ -2157,6 +2272,8 @@
         api.liveLoaded = state.liveApplied;
         api.liveStamp = state.liveStampSeen;
         api.lastLiveError = state.lastLiveError;
+        api.lastProbeError = state.lastProbeError;
+        api.probeCache = probeCache;
         api.open = openOverlay;
         api.close = closeOverlay;
         window.__LARK_INLINE_EMOJI__ = api;
@@ -2405,7 +2522,7 @@
       bootData();
       var ctrl = attachListeners();
       window.__LARK_INLINE_EMOJI__ = {
-        version: '0.3.0',
+        version: '0.3.1',
         state: state,
         open: openOverlay,
         close: closeOverlay,

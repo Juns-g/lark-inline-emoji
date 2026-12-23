@@ -280,6 +280,9 @@ class WatcherAndCliTests(unittest.TestCase):
         self.assertEqual(data[5]['items'], [['v3_cat', 'Cat', 0], ['emoji_dog.png', 'Dog', 0]])
         self.assertEqual(data[6]['items'], [['DULLSTARE', '凝视', '', 0]])
         self.assertTrue(all(p['scope'] == 'tenant' and p['version'] for p in packs))
+        self.assertEqual(packs[0]['probeKeys'], ['a0'])
+        self.assertEqual(packs[6]['probeKeys'], ['DULLSTARE'])
+        self.assertNotIn('probeKeys', packs[4])
         self.assertIn('Access-Control-Allow-Origin: *', (output / '_headers').read_text())
 
     def test_market_builder_rejects_duplicate_ids_and_missing_offline_source(self):

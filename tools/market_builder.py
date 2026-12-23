@@ -89,13 +89,25 @@ def build_market(input_dir, out_dir, market_id, market_name, description='', sco
             data = json.dumps(pack, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8') + b'\n'
             files[pack_id] = data
             tags = raw.get('tags')
-            entries.append({
+            entry = {
                 'id': pack_id, 'name': pack['name'], 'description': _pack_description(raw, pack),
                 'kind': pack['kind'], 'scope': scope, 'count': len(pack['items']),
                 'tags': [tag for tag in tags if isinstance(tag, str)] if isinstance(tags, list) else [],
                 'coverUrl': _pack_cover_url(raw, pack),
                 'version': hashlib.sha256(data).hexdigest()[:16], 'packUrl': 'packs/' + pack_id + '.json',
-            })
+            }
+            if scope == 'tenant' and pack['kind'] == 'inline':
+                seen_groups, probes = set(), []
+                for row in pack['items']:
+                    gid = row[3] if len(row) > 3 else 0
+                    if gid not in seen_groups and row[0]:
+                        seen_groups.add(gid)
+                        probes.append(str(row[0]))
+                    if len(probes) >= 4:
+                        break
+                if probes:
+                    entry['probeKeys'] = probes
+            entries.append(entry)
     registry = {'v': 1, 'id': market_id, 'name': market_name, 'description': description,
                 'updatedAt': datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat(), 'packs': entries}
     (out_dir / 'packs').mkdir(parents=True, exist_ok=True)

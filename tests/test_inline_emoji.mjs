@@ -419,6 +419,19 @@ test('resolveImageUrls uses native-resource://sdk/image and CDN fallback for sti
   );
   assert.equal(inlineUrls.primary, 'native-resource://sdk/image?key=v3_0000_a');
 
+  const inlineMarketUrls = utils.resolveImageUrls(
+    { key: '7000000000000000001', label: 'ThinkCat', imageKey: 'v3_0000_a' },
+    { kind: 'inline', cdnBase: 'https://cdn.example.com/static/', reactionCdnBase: 'https://cdn.example.com/reaction/' }
+  );
+  assert.equal(inlineMarketUrls.primary, 'native-resource://sdk/image?key=v3_0000_a');
+  assert.equal(inlineMarketUrls.fallback, 'https://cdn.example.com/static/v3_0000_a');
+
+  const favFallbackUrls = utils.resolveImageUrls(
+    { key: '7000000000000000001', label: 'ThinkCat', imageKey: 'v3_0000_a' },
+    null
+  );
+  assert.equal(favFallbackUrls.fallback, 'https://s3-imfile.feishucdn.com/static-resource/v1/v3_0000_a');
+
   const stickerUrls = utils.resolveImageUrls(
     { label: 'CoolCat', imageKey: 'v2_0000_one' },
     {
@@ -468,7 +481,7 @@ test('live bundle data takes precedence over late embedded bundle without clobbe
 
   win.__LARK_INLINE_EMOJI_START__();
   const api = win.__LARK_INLINE_EMOJI__;
-  assert.equal(api.version, '0.3.0');
+  assert.equal(api.version, '0.3.1');
   assert.equal(typeof api.open, 'function');
   assert.equal(typeof api.close, 'function');
   assert.equal(typeof api.insertInlineEmoji, 'function');
@@ -495,4 +508,79 @@ test('live bundle data takes precedence over late embedded bundle without clobbe
   assert.equal(api.catalogsCount, 2);
   assert.equal(api.totalCatalogItems, 2);
   assert.equal(typeof api.open, 'function');
+});
+
+test('tenant market packs probe Feishu SDK permissions, fail closed without permission, and retry after transient errors', async () => {
+  const gatedRegistry = {
+    v: 1,
+    id: 'mixed',
+    name: 'Mixed Market',
+    packs: [
+      { id: 'pub', name: 'Public Pack', kind: 'inline', scope: 'public', count: 2, packUrl: 'packs/pub.json' },
+      { id: 'ten-ok', name: 'Permitted Tenant Pack', kind: 'inline', scope: 'tenant', probeKeys: ['7000000000000000101'], count: 9, packUrl: 'packs/ten-ok.json' },
+      { id: 'ten-no', name: 'Other Tenant Pack', kind: 'inline', scope: 'tenant', probeKeys: ['7000000000000000999'], count: 5, packUrl: 'packs/ten-no.json' },
+    ],
+  };
+  const fetchMock = async (url) => response(url, gatedRegistry);
+
+  // 1. Permitted tenant: LarkAPI.transport.callSdkApi returns permitted key -> unlocks ten-ok, hides ten-no
+  const calls = [];
+  const permitted = startPlugin({
+    fetch: fetchMock,
+    LarkAPI: {
+      transport: {
+        callSdkApi: async (cmd, payload) => {
+          calls.push([cmd, payload]);
+          return { data: { emojis: { '7000000000000000101': { imageKey: 'v3_ok', text: 'TenantCat' } } } };
+        },
+      },
+    },
+  });
+  // Empty favorites CTA navigates straight to market
+  click(permitted.panel, '去表情包市场挑表情');
+  await flush();
+  await flush();
+  assert.equal(calls.length, 1);
+  assert.match(calls[0][0], /^4140\|im\.v1\.GetEmojisRequest/);
+  assert.deepEqual(plain(calls[0][1].triggerKeys), ['7000000000000000101', '7000000000000000999']);
+  assert.ok(findNode(permitted.panel, (n) => n.textContent === 'Public Pack'));
+  assert.ok(findNode(permitted.panel, (n) => n.textContent === 'Permitted Tenant Pack'));
+  assert.ok(findNode(permitted.panel, (n) => n.textContent === '本租户可用'));
+  assert.equal(findNode(permitted.panel, (n) => n.textContent === 'Other Tenant Pack'), undefined);
+
+  // 2. External tenant (no matching keys) or absent LarkAPI -> hides both tenant packs, keeps public pack
+  const external = startPlugin({
+    fetch: fetchMock,
+    LarkAPI: { transport: { callSdkApi: async () => ({ data: { emojis: {} } }) } },
+  });
+  click(external.panel, '市场');
+  await flush();
+  await flush();
+  assert.ok(findNode(external.panel, (n) => n.textContent === 'Public Pack'));
+  assert.equal(findNode(external.panel, (n) => n.textContent === 'Permitted Tenant Pack'), undefined);
+  assert.equal(findNode(external.panel, (n) => n.textContent === 'Other Tenant Pack'), undefined);
+
+  // 3. Transient SDK error must NOT permanently cache false -> refresh retries and unlocks
+  let attempt = 0;
+  const flaky = startPlugin({
+    fetch: fetchMock,
+    LarkAPI: {
+      transport: {
+        callSdkApi: async () => {
+          attempt += 1;
+          if (attempt === 1) throw new Error('sdk warming up');
+          return { data: { emojis: { '7000000000000000101': { imageKey: 'v3_ok' } } } };
+        },
+      },
+    },
+  });
+  click(flaky.panel, '市场');
+  await flush();
+  await flush();
+  assert.equal(findNode(flaky.panel, (n) => n.textContent === 'Permitted Tenant Pack'), undefined);
+  assert.equal(flaky.api.lastProbeError, 'sdk warming up');
+  click(flaky.panel, '刷新');
+  await flush();
+  await flush();
+  assert.ok(findNode(flaky.panel, (n) => n.textContent === 'Permitted Tenant Pack'));
 });
