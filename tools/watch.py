@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Auto-update watcher & LaunchAgent manager for lark-inline-emoji (macOS).
+"""Optional update watcher & LaunchAgent manager for lark-inline-emoji (macOS).
 
 Detects when Lark / Feishu Desktop replaces lark-api.asar (auto-update or manual
-update), checks whether lark-inline-emoji (and coexisting lark-emoji-kit, if
-installed) are still present, and:
-  1. Attempts clean incremental re-injection automatically (no forced restart).
-  2. If macOS TCC App Management blocks background writes (PermissionError),
-     sends at most ONE macOS notification per Lark build telling the user to run
-     `lark-reinject` in their authorized local terminal.
+update) and checks whether lark-inline-emoji (and coexisting lark-emoji-kit, if
+installed) are still present.
+
+IMPORTANT (Safety Default):
+  Background auto-reinject is DISABLED by default (notify-only). Modern macOS
+  `syspolicyd` performs a full bundle integrity scan on the FIRST launch of
+  every newly updated Lark.app build even without `com.apple.quarantine`. If a
+  background watcher patches `lark-api.asar` before the user launches the new
+  Lark build once, Gatekeeper rejects launch with "Lark is damaged".
+
+  Users should let each updated Lark.app open once normally, then re-run
+  `lark-reinject` (or ask their AI agent to re-inject). Background
+  auto-reinject is strictly opt-in via `--auto-reinject`.
 
 Zero dependencies: Python 3 stdlib only.
 """
@@ -77,7 +84,7 @@ def send_macos_notification(title, message):
         pass
 
 
-def check_and_recover(app, kit_home, lek_home=None, notify=True, auto_reinject=True, dry_run=False):
+def check_and_recover(app, kit_home, lek_home=None, notify=True, auto_reinject=False, dry_run=False):
     status = asar_patch.inspect_status(app, kit_home=kit_home)
     expected = expected_plugins(lek_home)
     missing = missing_plugins(status, expected)
@@ -140,7 +147,8 @@ def check_and_recover(app, kit_home, lek_home=None, notify=True, auto_reinject=T
         result['tccBlocked'] = ('Operation not permitted' in err_text) or ('Permission denied' in err_text)
         result['quarantineBlocked'] = 'com.apple.quarantine' in err_text
 
-    # Notify at most once per Lark build key when recovery needs user terminal (TCC / quarantine)
+    # Notify at most once per Lark build key so the user opens the updated Lark
+    # once normally before re-injecting manually (or asking their AI agent).
     if notify and state.get('lastNotifiedKey') != app_key:
         if result.get('quarantineBlocked'):
             send_macos_notification(
@@ -149,8 +157,9 @@ def check_and_recover(app, kit_home, lek_home=None, notify=True, auto_reinject=T
             )
         else:
             send_macos_notification(
-                '飞书已更新，需恢复插件',
-                '飞书 %s 缺少 %s，请在终端执行：lark-reinject' % (status['version'], ' + '.join(missing)),
+                '飞书已更新，请先打开一次原版再重新注入',
+                '飞书 %s 缺少 %s。请先正常打开一次原版飞书完成系统校验，再执行 lark-reinject 或让 AI 重新注入。'
+                % (status['version'], ' + '.join(missing)),
             )
         state['lastNotifiedKey'] = app_key
         result['notified'] = True
@@ -190,13 +199,16 @@ def discover_authorized_python(tcc_lines=None, fallback=None):
     return fallback or sys.executable
 
 
-def build_launch_agent_plist(app, kit_home, python_exe=None):
-    py = python_exe or discover_authorized_python()
+def build_launch_agent_plist(app, kit_home, python_exe=None, auto_reinject=False):
+    py = python_exe or (discover_authorized_python() if auto_reinject else sys.executable)
     watch_script = os.path.join(kit_home, 'app', 'tools', 'watch.py')
     log_path = os.path.join(kit_home, 'watcher.log')
+    prog_args = [py, watch_script, '--app', app, '--kit-home', kit_home]
+    if auto_reinject:
+        prog_args.append('--auto-reinject')
     return {
         'Label': WATCHER_LABEL,
-        'ProgramArguments': [py, watch_script, '--app', app, '--kit-home', kit_home, '--run'],
+        'ProgramArguments': prog_args,
         'EnvironmentVariables': {
             'LIE_KIT_HOME': kit_home,
         },
@@ -213,9 +225,9 @@ def build_launch_agent_plist(app, kit_home, python_exe=None):
     }
 
 
-def install_watcher(app, kit_home, python_exe=None):
+def install_watcher(app, kit_home, python_exe=None, auto_reinject=False):
     os.makedirs(os.path.dirname(PLIST_PATH), exist_ok=True)
-    plist_data = build_launch_agent_plist(app, kit_home, python_exe=python_exe)
+    plist_data = build_launch_agent_plist(app, kit_home, python_exe=python_exe, auto_reinject=auto_reinject)
     with open(PLIST_PATH, 'wb') as f:
         plistlib.dump(plist_data, f, fmt=plistlib.FMT_XML)
     uid = str(os.getuid())
@@ -225,6 +237,8 @@ def install_watcher(app, kit_home, python_exe=None):
         'plist': PLIST_PATH,
         'label': WATCHER_LABEL,
         'python': plist_data['ProgramArguments'][0],
+        'autoReinject': bool(auto_reinject),
+        'mode': 'auto-reinject' if auto_reinject else 'notify-only',
         'loaded': res.returncode == 0,
         'stderr': res.stderr.strip(),
     }
@@ -241,19 +255,24 @@ def uninstall_watcher():
 
 
 def main():
-    ap = argparse.ArgumentParser(description='Watch Lark.app updates and recover emoji plugins.')
+    ap = argparse.ArgumentParser(description='Watch Lark.app updates and notify (or opt-in recover) emoji plugins.')
     ap.add_argument('--app', default='/Applications/Lark.app')
     ap.add_argument('--kit-home', default=catalog_builder.default_kit_home())
-    ap.add_argument('--run', action='store_true', help='Run one check + auto-recover/notify cycle')
+    ap.add_argument('--run', action='store_true', help='Legacy flag kept for compatibility; notify-only unless --auto-reinject is also passed')
+    ap.add_argument(
+        '--auto-reinject',
+        action='store_true',
+        help='OPT-IN (experimental): write lark-api.asar in background. Known issue: can race macOS Gatekeeper first-launch scan on updated Lark builds.',
+    )
     ap.add_argument('--check-quiet', action='store_true', help='Print 1-line reminder only when plugins are missing; no auto-write')
-    ap.add_argument('--install-watcher', action='store_true', help='Install & load macOS LaunchAgent watcher')
+    ap.add_argument('--install-watcher', action='store_true', help='Install & load optional macOS LaunchAgent watcher (notify-only by default)')
     ap.add_argument('--uninstall-watcher', action='store_true', help='Unload & remove macOS LaunchAgent watcher')
     ap.add_argument('--no-notify', action='store_true')
     args = ap.parse_args()
 
     kit_home = os.path.expanduser(args.kit_home)
     if args.install_watcher:
-        print(json.dumps(install_watcher(args.app, kit_home), ensure_ascii=False, indent=2))
+        print(json.dumps(install_watcher(args.app, kit_home, auto_reinject=args.auto_reinject), ensure_ascii=False, indent=2))
         return
     if args.uninstall_watcher:
         print(json.dumps(uninstall_watcher(), ensure_ascii=False, indent=2))
@@ -262,11 +281,11 @@ def main():
         status = asar_patch.inspect_status(args.app, kit_home=kit_home)
         missing = missing_plugins(status, expected_plugins())
         if missing:
-            print('[lark-inline-emoji] Lark %s missing %s — run: lark-reinject' % (status['version'], ' + '.join(missing)))
+            print('[lark-inline-emoji] Lark %s missing %s — launch Lark once normally, then run: lark-reinject' % (status['version'], ' + '.join(missing)))
             raise SystemExit(2)
         return
 
-    res = check_and_recover(args.app, kit_home, notify=not args.no_notify, auto_reinject=args.run)
+    res = check_and_recover(args.app, kit_home, notify=not args.no_notify, auto_reinject=bool(args.auto_reinject))
     print(json.dumps(res, ensure_ascii=False))
 
 

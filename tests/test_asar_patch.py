@@ -333,6 +333,14 @@ class WatcherAndCliTests(unittest.TestCase):
         self.assertEqual(plist['Label'], watch.WATCHER_LABEL)
         self.assertEqual(plist['StartInterval'], 300)
         self.assertEqual(len(plist['WatchPaths']), 2)
+        # Safety default: notify-only (no --auto-reinject or --run write trigger)
+        self.assertNotIn('--auto-reinject', plist['ProgramArguments'])
+        self.assertNotIn('--run', plist['ProgramArguments'])
+
+        opt_in_plist = watch.build_launch_agent_plist(
+            '/Applications/Lark.app', self.kit_home, python_exe='/usr/bin/python3', auto_reinject=True
+        )
+        self.assertIn('--auto-reinject', opt_in_plist['ProgramArguments'])
 
         bin_dir = os.path.join(self.tmp, 'bin')
         wrapper = install.install_cli_wrapper(self.kit_home, bin_dir=bin_dir)
@@ -342,8 +350,26 @@ class WatcherAndCliTests(unittest.TestCase):
             body = f.read()
         self.assertIn('--reapply-all', body)
         self.assertIn('--check-quiet', body)
+        self.assertIn('--uninstall-watcher', body)
         self.assertIn('--data-only', body)
         self.assertIn('--add-market', body)
+
+    def test_watcher_legacy_run_flag_does_not_auto_reinject_without_opt_in(self):
+        import watch
+        app, _ = make_fake_lark_app(self.tmp, b'console.log("fresh-update");\n')
+        called = []
+        with mock.patch.object(watch, 'check_and_recover', side_effect=lambda *a, **kw: (called.append(kw), {'ok': False})[1]), \
+             mock.patch.object(sys, 'argv', ['watch.py', '--app', app, '--kit-home', self.kit_home, '--run', '--no-notify']):
+            watch.main()
+        self.assertEqual(len(called), 1)
+        self.assertFalse(called[0]['auto_reinject'])
+
+        called.clear()
+        with mock.patch.object(watch, 'check_and_recover', side_effect=lambda *a, **kw: (called.append(kw), {'ok': False})[1]), \
+             mock.patch.object(sys, 'argv', ['watch.py', '--app', app, '--kit-home', self.kit_home, '--auto-reinject', '--no-notify']):
+            watch.main()
+        self.assertEqual(len(called), 1)
+        self.assertTrue(called[0]['auto_reinject'])
 
     def test_installer_adds_remote_catalog_url_with_data_only(self):
         import install
@@ -568,7 +594,19 @@ class WatcherAndCliTests(unittest.TestCase):
             st = asar_patch.inspect_status(app, kit_home=self.kit_home)
         self.assertTrue(st['quarantinePresent'])
         self.assertEqual(st['quarantinePaths'], ['.'])
+        self.assertFalse(st['sealedResourcesModified'])
         self.assertFalse(st['gatekeeperSafe'])
+
+        # Patched app without quarantine keeps shallow codesign valid, but MUST NOT claim gatekeeperSafe=True
+        asar_patch.patch_asar(app, self.feature_js, kit_home=self.kit_home)
+        with mock.patch.object(asar_patch, 'has_xattr', return_value=False), \
+             mock.patch.object(asar_patch, 'codesign_ok', return_value=True):
+            st_patched = asar_patch.inspect_status(app, kit_home=self.kit_home)
+        self.assertTrue(st_patched['patched'])
+        self.assertTrue(st_patched['codesignValid'])
+        self.assertTrue(st_patched['sealedResourcesModified'])
+        self.assertFalse(st_patched['quarantinePresent'])
+        self.assertFalse(st_patched['gatekeeperSafe'])
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS xattr integration test')
     def test_real_macos_xattr_quarantine_detection_and_clear(self):

@@ -5,8 +5,8 @@ Usage:
   python3 tools/install.py                         # Install/update plugin into Lark.app
   python3 tools/install.py --reapply-all           # Re-apply lark-emoji-kit (if present), then install lark-inline-emoji
   python3 tools/install.py --install-cli           # Install ~/.local/bin/lark-reinject helper command
-  python3 tools/install.py --install-watcher       # Install macOS LaunchAgent to detect Lark auto-updates
-  python3 tools/install.py --uninstall-watcher     # Remove the auto-update LaunchAgent
+  python3 tools/install.py --install-watcher       # Optional: install notify-only macOS LaunchAgent (auto-reinject disabled by default)
+  python3 tools/install.py --uninstall-watcher     # Remove the update LaunchAgent
   python3 tools/install.py --add-catalog path.tsv  # Copy catalog JSON/table or subscribe non-CORS HTTPS JSON URL
   python3 tools/install.py --data-only --add-catalog https://example.com/emojis.json  # Hot-reload live-data.json only
   python3 tools/install.py --add-market https://market.example.com/registry.json  # Add a market without repatching Lark
@@ -51,8 +51,12 @@ def restart_lark(app):
     if res.returncode != 0:
         err = ((res.stderr or '') + '\n' + (res.stdout or '')).strip()
         print('WARNING: Failed to launch %s (exit %d): %s' % (app, res.returncode, err or 'unknown error'))
-        print('If macOS Gatekeeper reports Lark as damaged, clear quarantine and retry:')
-        print('  xattr -dr com.apple.quarantine %s' % app)
+        print('If macOS Gatekeeper reports Lark as damaged:')
+        print('  1. Stop any background watcher: python3 ~/.lark-inline-emoji/app/tools/install.py --uninstall-watcher')
+        print('  2. Clear quarantine if present: xattr -dr com.apple.quarantine %s' % app)
+        print('  3. If Lark just updated and has never opened yet, restore pristine asar first:')
+        print('     python3 ~/.lark-inline-emoji/app/tools/install.py --uninstall --no-restart')
+        print('     codesign --verify --deep --strict %s && open -a %s' % (app, app))
 
 
 def _copy_if_distinct(src, dst):
@@ -93,6 +97,9 @@ def install_cli_wrapper(kit_home, bin_dir=None, python_exe=None):
         '  --check|check)\n'
         '    exec "$PY" %s --check-quiet\n'
         '    ;;\n'
+        '  --uninstall-watcher|uninstall-watcher)\n'
+        '    exec "$PY" %s --uninstall-watcher\n'
+        '    ;;\n'
         '  --uninstall|uninstall)\n'
         '    shift\n'
         '    exec "$PY" %s --uninstall "$@"\n'
@@ -108,6 +115,7 @@ def install_cli_wrapper(kit_home, bin_dir=None, python_exe=None):
         default_py,
         json.dumps(install_entry),
         json.dumps(watch_entry),
+        json.dumps(install_entry),
         json.dumps(install_entry),
         json.dumps(install_entry),
         json.dumps(install_entry),
@@ -130,8 +138,10 @@ def main():
     ap.add_argument('--import-favorites', default=None, help='Copy a favorites JSON file to <kit-home>/favorites.json')
     ap.add_argument('--reapply-all', action='store_true', help='If ~/.lark-emoji-kit is installed, re-apply it first so both plugins coexist cleanly')
     ap.add_argument('--install-cli', action='store_true', help='Install ~/.local/bin/lark-reinject helper command only')
-    ap.add_argument('--install-watcher', action='store_true', help='Install & enable macOS LaunchAgent auto-update watcher')
-    ap.add_argument('--uninstall-watcher', action='store_true', help='Disable & remove macOS LaunchAgent auto-update watcher')
+    ap.add_argument('--install-watcher', action='store_true', help='Optional: install notify-only macOS LaunchAgent watcher (does not auto-write by default)')
+    ap.add_argument('--auto-reinject', action='store_true', help='OPT-IN (experimental, known Gatekeeper first-launch race issue): allow --install-watcher to auto-write lark-api.asar in background')
+    ap.add_argument('--uninstall-watcher', action='store_true', help='Disable & remove macOS LaunchAgent watcher')
+    ap.add_argument('--deep-verify', action='store_true', help='With --status, also run slow `codesign --verify --deep --strict`')
     ap.add_argument('--no-network', action='store_true', help='Do not fetch remoteUrl catalogs during build (use local cache only)')
     ap.add_argument('--no-restart', action='store_true', help='Do not restart Lark Desktop after patching')
     ap.add_argument('--dry-run', action='store_true', help='Build payload and verify asar without writing to Lark.app')
@@ -166,7 +176,7 @@ def main():
     os.makedirs(catalogs_dir, exist_ok=True)
 
     if args.status:
-        status = asar_patch.inspect_status(args.app, kit_home=kit_home)
+        status = asar_patch.inspect_status(args.app, kit_home=kit_home, deep_verify=args.deep_verify)
         status['kitHome'] = kit_home
         status['catalogFiles'] = sorted(f for f in os.listdir(catalogs_dir) if f.lower().endswith(('.json',) + catalog_builder.TABLE_EXTENSIONS))
         status['expectedPlugins'] = watch.expected_plugins()
@@ -197,9 +207,12 @@ def main():
 
     if args.install_watcher:
         wrapper = install_cli_wrapper(kit_home)
-        wres = watch.install_watcher(args.app, kit_home)
+        wres = watch.install_watcher(args.app, kit_home, auto_reinject=args.auto_reinject)
         print('Installed CLI helper:', wrapper)
-        print('Installed auto-update watcher:', json.dumps(wres, ensure_ascii=False))
+        print('Installed optional watcher (%s): %s' % (wres['mode'], json.dumps(wres, ensure_ascii=False)))
+        if not args.auto_reinject:
+            print('Note: Background auto-reinject is disabled by default due to a known macOS Gatekeeper first-launch race.')
+            print('After Lark updates, launch the updated Lark once normally, then re-run `lark-reinject` or ask your AI agent to re-inject.')
         return
 
     # Import optional user catalogs & favorites into kit_home (outside git repo)

@@ -6,7 +6,12 @@
 - **零外部依赖**：纯 Python 3 标准库安装/补丁器 + 原生 ES2019 注入脚本。
 - **保护外层签名与权限 + 防 Gatekeeper 误报损坏**：仅增量修补 `lark-api.asar`，绝不修改 `Info.plist`，保持外层签名与 macOS 截屏/钥匙串 TCC 权限有效；注入前自动检测并清理浏览器下载残留的 `com.apple.quarantine` 隔离属性，若无法清理则拒绝修改，避免触发「飞书已损坏，无法打开」。
 - **插件友好共存**：独立 Marker 隔离，自动保留并支持一键联动重注 [`lark-emoji-kit`](https://github.com/search?q=lark-emoji-kit)。
-- **防更新失效 + 防超限崩溃**：内置 `lark-reinject` 命令、macOS `LaunchAgent` 更新自愈守护，以及针对 Lark `704 KiB` 预加载上限的 `640 KiB` 硬护栏。
+- **一键恢复 + 防超限崩溃**：内置 `lark-reinject` 命令与针对 Lark `704 KiB` 预加载上限的 `640 KiB` 硬护栏。
+
+> ⚠️ **重要提醒（自动更新后注入机制变更）**：
+> **后台自动更新注入（`--install-watcher` 自动改包）当前存在已知问题，已默认关闭、改为选择性开启**。现代 macOS 的 `syspolicyd` 会对飞书每次自动更新替换的新版 `Lark.app` 在**首次启动**时执行完整签名校验；若后台守护抢在新版首启前自动改写 `lark-api.asar`，会触发「“飞书”已损坏，无法打开」弹窗。
+> - **正确使用方式**：每次飞书自动更新或重装后，**请先正常打开一次原版飞书**（完成系统首次校验），再**重新让 AI 注入**或在本机终端执行 `lark-reinject`。
+> - **此前安装过后台守护的用户**，建议先执行停用命令：`python3 ~/.lark-inline-emoji/app/tools/install.py --uninstall-watcher`。
 
 ---
 
@@ -21,10 +26,11 @@
 ```text
 请先阅读 https://raw.githubusercontent.com/Juns-g/lark-inline-emoji/main/SKILL.md，
 然后按其中的步骤帮我安装 lark-inline-emoji 到本机 /Applications/Lark.app：
-1. 克隆仓库到 ~/.local/src/lark-inline-emoji（避免放到 ~/Documents 或 ~/Desktop）
-2. 如已安装 ~/.lark-emoji-kit，使用 --reapply-all 保持双插件共存
-3. 同时安装 lark-reinject 命令和自动更新守护（--install-cli --install-watcher）
-4. 安装后按 SKILL.md 完成 --status 与飞书 apollo 日志的 RunScriptend, result=1 验收
+1. 如飞书当前有待重启应用的更新，先让我完成更新并正常打开一次原版飞书再注入
+2. 克隆仓库到 ~/.local/src/lark-inline-emoji（避免放到 ~/Documents 或 ~/Desktop）
+3. 如已安装 ~/.lark-emoji-kit，使用 --reapply-all 保持双插件共存
+4. 安装 lark-reinject 命令（--install-cli）；不要默认开启后台自动注入守护（--install-watcher 仅选择性开启）
+5. 安装后按 SKILL.md 完成 --status 与飞书 apollo 日志的 RunScriptend, result=1 验收
 ```
 
 ### 方式 2：安装为可复用的 Agent Skill
@@ -62,7 +68,8 @@ AI 会自动按 [`SKILL.md`](SKILL.md) 执行并在完成后用真实日志验�
 2. **注入前必须清理 `com.apple.quarantine`**：`lark-api.asar` 是 `Lark Framework.framework` 内的封签资源；若 `/Applications/Lark.app` 仍带有浏览器下载产生的 `com.apple.quarantine` 属性，修改 `lark-api.asar` 后 macOS Gatekeeper 会弹窗报「飞书已损坏，无法打开」。本工具会在写盘前自动执行 `xattr -drs com.apple.quarantine`，若清理失败则中止注入，绝不写坏飞书。
 3. **不绕过 macOS TCC**：远程 SSH / 无「App 管理」权限的进程写 `/Applications/Lark.app` 会被系统拦截（`Operation not permitted`），需由本机已授权终端或已授权 Python 的 LaunchAgent 执行。
 4. **严守 `640 KiB` 预加载体积上限**：Lark 桌面端 `ShellAPI` 加载 `lark-api-injected.js` 存在 `704 KiB`（`0xB0000`）缓冲上限，超限会截断并触发「提示页面异常」。本工具自动将内嵌 gzip 控制在 `≤ 48 KiB`，全量词库经 `~/.lark-inline-emoji/live-data.json` 热加载。
-5. **必须做双验收**：`install.py --status`（`patched: true`, `oversized: false`, `codesignValid: true`, `quarantinePresent: false`, `gatekeeperSafe: true`）+ 飞书 `apollo_YYYY.MMDD.log` 中 `lark-api-injected.js` 全部 `RunScriptend, result=1` 且 0 条 `SyntaxError`。
+5. **必须做双验收**：`install.py --status`（`patched: true`, `oversized: false`, `codesignValid: true`, `quarantinePresent: false`, `missingPlugins: []`；注：已注入态下 `sealedResourcesModified: true`、`gatekeeperSafe: false` 属如实汇报）+ 飞书 `apollo_YYYY.MMDD.log` 中 `lark-api-injected.js` 全部 `RunScriptend, result=1` 且 0 条 `SyntaxError`。
+6. **不默认开启后台自动注入**：飞书更新或重装后必须先让原版飞书正常打开一次完成 macOS 首次完整性校验，再重新让 AI 注入或运行 `lark-reinject`。
 
 ---
 
@@ -101,8 +108,11 @@ python3 tools/install.py
 # 或：如果你同时装了 lark-emoji-kit，推荐用 --reapply-all 按顺序联动注入，确保双插件共存
 python3 tools/install.py --reapply-all
 
-# 2. 安装命令行助手 lark-reinject 与自动更新监控 LaunchAgent（推荐）
-python3 tools/install.py --install-cli --install-watcher
+# 2. 安装命令行助手 lark-reinject（飞书更新后先正常打开一次原版飞书，再执行 lark-reinject 或让 AI 重新注入）
+python3 tools/install.py --install-cli
+
+# （可选）此前装过旧版后台自动更新守护的，建议先关闭：
+python3 tools/install.py --uninstall-watcher
 ```
 
 ---
@@ -180,32 +190,31 @@ python3 tools/market_builder.py --input-dir /path/to/catalogs --out-dir /path/to
 
 ---
 
-## 🔄 飞书更新后的自动检测与一键恢复 / Auto-Update Recovery
+## 🔄 飞书更新后的恢复方式 / Update Recovery
 
-飞书桌面端自动更新或手动升级时会覆盖 `lark-api.asar`。本插件提供双层恢复方案：
+> ⚠️ **已知问题与默认变更**：后台自动更新注入（LaunchAgent watcher 自动改写 `lark-api.asar`）当前与 macOS `syspolicyd` 对新版飞书首次启动的完整性校验存在竞争冲突，容易触发「“飞书”已损坏，无法打开」。**因此已默认关闭后台自动注入，改为选择性开启**；飞书每次自动更新或重装后，请按下面两步手动或让 AI 重新注入：
 
-### 1. 一键恢复命令 `lark-reinject`
-
-安装时会自动写入 `~/.local/bin/lark-reinject`（请确保 `~/.local/bin` 在 `PATH` 中）：
-
-```bash
-lark-reinject            # 按顺序重注 lark-emoji-kit（若已装）+ lark-inline-emoji，验签并重启飞书
-lark-reinject --status   # 查看双插件状态、注入体积、签名状态与 watcher 状态
-lark-reinject --check    # 静默检查（缺失或超限时输出 1 行提醒并返回退出码 2）
-lark-reinject --uninstall # 仅卸载 lark-inline-emoji（保留 lark-emoji-kit）
-```
-
-### 2. 自动监控守护 `LaunchAgent`
-
-启用后，系统会监听 `/Applications/Lark.app/Contents/Info.plist` 与 `Versions/` 目录变化（并每 5 分钟兜底巡检一次）：
-- 自动发现 `tccutil list -s SystemPolicyAppBundles` 中已授权的 `python3`，若具备权限则后台自动完成双插件重注并发送系统通知提示重启飞书；
-- 若后台无写权限，每个新版本仅推送 **1 次** macOS 通知提醒你运行 `lark-reinject`，不刷屏；
-- 若检测到 `lark-api-injected.js` 超出 `640 KiB` 安全阈值，也会自动触发自愈重注。
+1. **先正常打开一次更新后的原版飞书**（完成 macOS 首次系统校验；若安装前飞书已有待重启应用的更新，也先完成更新并打开一次）。
+2. **再重新让 AI 注入**，或在本机终端执行一条命令：
 
 ```bash
-python3 tools/install.py --install-watcher    # 启用自动更新守护
-python3 tools/install.py --uninstall-watcher  # 关闭并移除守护
+lark-reinject                # 按顺序重注 lark-emoji-kit（若已装）+ lark-inline-emoji，验签并重启飞书
+lark-reinject --status       # 查看双插件状态、注入体积、签名状态与 watcher 状态
+lark-reinject --check        # 静默检查（缺失或超限时输出 1 行提醒并返回退出码 2）
+lark-reinject --uninstall-watcher  # 关闭并移除旧版后台自动更新守护
+lark-reinject --uninstall    # 仅卸载 lark-inline-emoji（保留 lark-emoji-kit）
 ```
+
+### 可选守护 `LaunchAgent`（选择性开启，默认仅提醒不自动改包）
+
+如果你确实希望在飞书更新后收到系统弹窗提醒，可**选择性开启**监听守护。自 `v0.3.3` 起，`--install-watcher` **默认仅发送通知提醒（`notify-only`），不会在后台自动修改 `lark-api.asar`**（旧版 plist 里的 `--run` 升级后也会自动降级为仅提醒，不再抢跑改包）：
+
+```bash
+python3 tools/install.py --install-watcher    # 选择性开启：仅系统通知提醒，不自动改包
+python3 tools/install.py --uninstall-watcher  # 关闭并移除守护（推荐此前开启过自动注入的用户先执行）
+```
+
+> 仅当你明确了解上述 macOS 首启风险并执意启用实验性后台自动写包时，才需额外追加 `--auto-reinject`；**当前不建议开启**。
 
 ---
 
@@ -219,7 +228,7 @@ lark-reinject --status
 python3 tools/install.py --status
 ```
 
-健康状态应满足：`"patched": true`、`"oversized": false`（`injectedJsBytes <= 655360`）、`"codesignValid": true`、`"quarantinePresent": false`、`"gatekeeperSafe": true`、`"missingPlugins": []`。
+健康状态应满足：`"patched": true`、`"oversized": false`（`injectedJsBytes <= 655360`）、`"codesignValid": true`（外层浅验签有效，保 TCC）、`"quarantinePresent": false`、`"missingPlugins": []`。注：已注入态下因 `lark-api.asar` 被修改，`"sealedResourcesModified": true`、`"gatekeeperSafe": false` 为如实汇报（如需要慢速深层验签可加 `--deep-verify`）。
 
 ### 验证飞书运行时日志
 
@@ -234,13 +243,25 @@ tail -n 3000 "$LOG" | grep -a -E "lark-api-injected|RunScript|SyntaxError" | tai
 
 ### 常见问题
 
-- **弹窗提示「“飞书”已损坏，无法打开。你应该将它移到废纸篓。」**：
-  - **原因**：`/Applications/Lark.app` 仍带有浏览器（Chrome/Safari 等）下载时附带的 `com.apple.quarantine` 隔离属性；修改 `Lark Framework.framework` 内的封签资源 `lark-api.asar` 后，macOS Gatekeeper 在启动时对隔离应用做深层验签就会拦截（外层 `codesign --verify` 虽通过，但深层验签失败）。
-  - **立即恢复**（无需重装飞书）：在本机终端执行：
+- **弹窗提示「“飞书”已损坏，无法打开。你应该将它移到废纸篓。」（无论提示来自 Chrome 下载还是「此文件下载于未知日期」）**：
+  - **常见原因有两类**：
+    1. **浏览器下载隔离属性**：`/Applications/Lark.app` 带有 `com.apple.quarantine`，修改封签 `lark-api.asar` 后触发 Gatekeeper 深层验签拦截。
+    2. **更新后未首启即被改包（旧版 watcher 抢跑）**：现代 macOS 的 `syspolicyd` 对每次自动更新的新版 `Lark.app` 在首次启动时都会做完整 `BundleIntegrity` 扫描（即使没有 `com.apple.quarantine`）；旧版后台 watcher 在新版刚落地、尚未首次打开时抢跑注入就会触发拦截。
+  - **无损恢复（无需重装飞书，别点「移到废纸篓」）**：
     ```bash
+    # 1. 先停掉后台自动更新守护，防止再次抢跑
+    python3 ~/.lark-inline-emoji/app/tools/install.py --uninstall-watcher
+
+    # 2. 如有隔离属性先清掉（目录归属 root 时前加 sudo）
     xattr -dr com.apple.quarantine /Applications/Lark.app
+
+    # 3. 从备份按字节还原原版 lark-api.asar（暂不自动拉起）
+    python3 ~/.lark-inline-emoji/app/tools/install.py --uninstall --no-restart
+
+    # 4. 确认深层验签通过后再打开原版飞书完成首启
+    codesign --verify --deep --strict /Applications/Lark.app && open -a /Applications/Lark.app
     ```
-    （如提示权限不足且 `/Applications/Lark.app` 归属 `root`，前加 `sudo`；如报 `Operation not permitted`，先在「系统设置 → 隐私与安全性 → App 管理」授权终端）。更新到最新版后，`install.py` / `lark-reinject` 会在写盘前自动清理隔离属性，避免再次发生。
+    若第 4 步显示 `valid on disk` 但打开仍弹窗（命中了 macOS `syspolicyd` 失败缓存），重启一次 Mac，或将 `/Applications/Lark.app` APFS 克隆替换刷新 inode 并重注册 LaunchServices 后即可正常打开；原版飞书成功打开一次后，再重新让 AI 注入或执行 `lark-reinject`。
 - **提示 `Permission denied` / `Operation not permitted`**：前往「系统设置 → 隐私与安全性 → App 管理」勾选你使用的终端 App，再在**本机终端**重新执行 `lark-reinject`。
 - **更新插件前遇到飞书「提示页面异常」**：确认已升级到 `v0.2.0+` 并运行 `lark-reinject`。新版内置 `48 KiB` 内嵌预算 + `640 KiB` 硬护栏，彻底规避 Lark `704 KiB` 预加载截断问题。
 - **干净卸载**：

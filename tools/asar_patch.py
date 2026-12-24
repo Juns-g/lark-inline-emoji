@@ -421,17 +421,34 @@ def codesign_ok(app):
         return None
 
 
-def inspect_status(app, kit_home=KIT_HOME):
+def codesign_deep_ok(app):
+    try:
+        res = subprocess.run(['codesign', '--verify', '--deep', '--strict', app], capture_output=True, text=True, timeout=60)
+        return res.returncode == 0
+    except Exception:
+        return None
+
+
+def inspect_status(app, kit_home=KIT_HOME, deep_verify=False):
     version, wc = find_webcontent(app)
     asar_path = os.path.join(wc, 'lark-api.asar')
     app_key, _, build = app_identity(app, version)
     header, entries, files = read_asar(asar_path)
     content = files.get(('lark-api-injected.js',), b'')
     coexisting = [name for name, m in OTHER_MARKERS.items() if m in content]
+    patched = MARKER_START in content
+    sealed_modified = bool(patched or coexisting)
     bdir = os.path.join(kit_home, 'backup', app_key)
     qpaths = find_quarantined_paths(app, version=version)
     cs_valid = codesign_ok(app)
-    return {
+    deep_valid = codesign_deep_ok(app) if deep_verify else None
+    gatekeeper_safe = (
+        (not qpaths)
+        and (cs_valid is not False)
+        and (not sealed_modified)
+        and (deep_valid is not False)
+    )
+    out = {
         'app': app,
         'version': version,
         'build': build,
@@ -440,14 +457,18 @@ def inspect_status(app, kit_home=KIT_HOME):
         'injectedJsBytes': len(content),
         'maxInjectedJsBytes': MAX_INJECTED_JS_BYTES,
         'oversized': len(content) > MAX_INJECTED_JS_BYTES,
-        'patched': MARKER_START in content,
+        'patched': patched,
         'coexistingPlugins': coexisting,
         'backupExists': os.path.isfile(os.path.join(bdir, 'lark-api.asar')),
         'codesignValid': cs_valid,
+        'sealedResourcesModified': sealed_modified,
         'quarantinePresent': bool(qpaths),
         'quarantinePaths': qpaths,
-        'gatekeeperSafe': (not qpaths) and (cs_valid is not False),
+        'gatekeeperSafe': gatekeeper_safe,
     }
+    if deep_verify:
+        out['deepCodesignValid'] = deep_valid
+    return out
 
 
 def patch_asar(app, feature_js_path, data_js_path=None, kit_home=KIT_HOME, dry_run=False, max_injected_bytes=MAX_INJECTED_JS_BYTES):

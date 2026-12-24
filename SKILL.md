@@ -10,7 +10,9 @@ This skill guides an AI coding agent through installing and maintaining **lark-i
 ## Non-Negotiable Safety Rules
 
 1. **Never modify `Contents/Info.plist`**: Modifying `Info.plist` breaks the outer Apple Developer ID code signature and causes macOS TCC to revoke Screen Recording / Keychain access. `tools/asar_patch.py` never touches `Info.plist`.
-2. **Always clear `com.apple.quarantine` before patching `lark-api.asar`**: `lark-api.asar` is a sealed resource inside `Lark Framework.framework/_CodeSignature/CodeResources`. While modifying it leaves the outer shallow signature (`codesign --verify /Applications/Lark.app`) valid, deep Gatekeeper verification fails. If `/Applications/Lark.app` still has `com.apple.quarantine` (e.g., downloaded via Chrome/Safari/Arc), macOS Gatekeeper blocks launch with **"“飞书”已损坏，无法打开"** / **"Lark is damaged and can't be opened"**. `tools/asar_patch.py` and `tools/install.py` automatically run `xattr -drs com.apple.quarantine` before modifying `lark-api.asar` and refuse to patch if quarantine remains.
+2. **Always clear `com.apple.quarantine` AND never patch an unlaunched fresh/updated `Lark.app`**: `lark-api.asar` is a sealed resource inside `Lark Framework.framework/_CodeSignature/CodeResources`. While modifying it leaves the outer shallow signature (`codesign --verify /Applications/Lark.app`) valid, deep Gatekeeper verification fails. This triggers **"“飞书”已损坏，无法打开"** / **"Lark is damaged and can't be opened"** in TWO cases:
+   - `/Applications/Lark.app` still carries `com.apple.quarantine` (downloaded via Chrome/Safari/Arc) — `tools/asar_patch.py` automatically runs `xattr -drs com.apple.quarantine` before writing and aborts if quarantine remains.
+   - **Known issue with background auto-reinject watcher**: Modern macOS `syspolicyd` runs a full `BundleIntegrity` scan on the **first launch** of every newly updated `Lark.app` build even WITHOUT `com.apple.quarantine`. If a background watcher patches `lark-api.asar` before the user opens the updated Lark once, Gatekeeper kills it on first launch. Therefore **background auto-reinject is disabled by default (opt-in only)**; after any Lark update/reinstall (or if Lark currently has a pending update waiting to apply on restart), the user MUST open the unpatched Lark once normally before asking AI to re-inject or running `lark-reinject`.
 3. **Never bypass macOS TCC (`SystemPolicyAppBundles`)**: Writing inside `/Applications/Lark.app` requires macOS **App Management** permission. Remote sessions (`ssh`, background daemons without TCC grant) fail with `Operation not permitted` — this is expected OS security behavior.
    - Check authorized executables first with `tccutil list -s SystemPolicyAppBundles`.
    - If the current agent session lacks permission, either trigger an already-authorized LaunchAgent (`watch.py` automatically picks an authorized `python3` from `tccutil`) or ask the user to run the single install command once in their local GUI Terminal (which pops the native macOS consent dialog).
@@ -43,9 +45,13 @@ else
   python3 tools/install.py
 fi
 
-# 4. Install the one-command CLI helper (~/.local/bin/lark-reinject) and auto-update watcher
-python3 tools/install.py --install-cli --install-watcher
+# 4. Install the one-command CLI helper (~/.local/bin/lark-reinject)
+#    Do NOT install --install-watcher by default (auto-reinject currently has a known
+#    macOS Gatekeeper first-launch race; watcher is strictly opt-in and notify-only by default).
+python3 tools/install.py --install-cli
 ```
+
+Before running step 3, check with the user whether Lark Desktop currently has a pending update waiting to install on restart; if so, have them update and launch the unpatched Lark once first, then patch.
 
 If step 3 fails with `Permission denied` / `Operation not permitted`:
 - Do **not** retry with `sudo` or attempt TCC workarounds.
@@ -103,10 +109,11 @@ python3 ~/.lark-inline-emoji/app/tools/install.py --status
 Confirm all of:
 - `"patched": true`
 - `"oversized": false` and `"injectedJsBytes" <= 655360`
-- `"codesignValid": true`
-- `"quarantinePresent": false` and `"gatekeeperSafe": true`
+- `"codesignValid": true` (outer shallow signature intact, preserves macOS TCC)
+- `"quarantinePresent": false`
 - `"missingPlugins": []`
 - If `~/.lark-emoji-kit` exists: `"coexistingPlugins": ["lark-emoji-kit"]`
+- Note: When patched, `"sealedResourcesModified": true` and `"gatekeeperSafe": false` are expected truthful indicators (deep bundle verification only passes on an unpatched pristine `lark-api.asar`).
 
 ### 2. Live Runtime Verification in Lark Logs
 After Lark restarts (wait ~6 seconds), inspect today's Apollo log:
@@ -124,13 +131,18 @@ Confirm:
 
 When Lark Desktop auto-updates, it replaces `lark-api.asar`.
 
-- **Automatic**: The LaunchAgent (`com.juns.lark-inline-emoji.watcher`) watches `Contents/Info.plist` and `Versions/` (plus a 300-second interval). If its configured `python3` has App Management permission, it automatically re-injects both plugins and notifies the user to restart Lark; otherwise it sends one macOS notification per build.
-- **Manual / CLI**:
-  ```bash
-  lark-reinject --status   # Check plugin, size, watcher & codesign state
-  lark-reinject --check    # Quiet check (exit 2 + 1-line warning if missing or oversized)
-  lark-reinject            # Re-apply lark-emoji-kit (if installed) + lark-inline-emoji & restart Lark
-  ```
+- **Recommended manual / AI flow (safe against macOS Gatekeeper first-launch scan)**:
+  1. **First open the newly updated unpatched Lark Desktop normally once** so macOS `syspolicyd` completes first-launch bundle verification.
+  2. Then re-run `lark-reinject` (or ask the AI agent to re-inject):
+     ```bash
+     lark-reinject --status   # Check plugin, size, watcher & codesign state
+     lark-reinject --check    # Quiet check (exit 2 + 1-line warning if missing or oversized)
+     lark-reinject            # Re-apply lark-emoji-kit (if installed) + lark-inline-emoji & restart Lark
+     ```
+- **Optional notify-only watcher (opt-in only; auto-reinject is disabled by default)**:
+  - Background auto-reinject currently has a known macOS Gatekeeper first-launch race issue and is **disabled by default** in `v0.3.3+`.
+  - Users who previously enabled `--install-watcher` should disable it: `python3 ~/.lark-inline-emoji/app/tools/install.py --uninstall-watcher` (or `lark-reinject --uninstall-watcher`).
+  - If a user explicitly opts in to update reminders only, `python3 tools/install.py --install-watcher` installs a **notify-only** LaunchAgent (never writes `lark-api.asar` in the background unless the experimental `--auto-reinject` opt-in flag is explicitly passed; legacy `--run` plists also fall back to notify-only).
 
 ---
 
@@ -152,9 +164,9 @@ rm -f ~/.local/bin/lark-reinject
 
 | Symptom | Likely Cause | Fix |
 |---|---|---|
-| macOS dialog `"“飞书”已损坏，无法打开"` / `"Lark is damaged and can't be opened"` (often citing Chrome/Safari download time) | `/Applications/Lark.app` carries `com.apple.quarantine`; modifying the sealed `lark-api.asar` inside `Lark Framework.framework` fails deep Gatekeeper verification | Run `xattr -dr com.apple.quarantine /Applications/Lark.app` in a local macOS terminal (prefix with `sudo` if owned by root; grant App Management TCC if `Operation not permitted`), then re-open Lark or update and run `lark-reinject` |
+| macOS dialog `"“飞书”已损坏，无法打开"` / `"Lark is damaged and can't be opened"` (citing Chrome/Safari download OR `"downloaded on an unknown date"`) | Either `/Applications/Lark.app` carries `com.apple.quarantine`, OR a background watcher patched `lark-api.asar` on a freshly updated Lark build before its first launch (`syspolicyd` full `BundleIntegrity` scan) | Do NOT trash or reinstall Lark. Run in local terminal: 1) `python3 ~/.lark-inline-emoji/app/tools/install.py --uninstall-watcher`, 2) `xattr -dr com.apple.quarantine /Applications/Lark.app` (with `sudo` if root-owned), 3) `python3 ~/.lark-inline-emoji/app/tools/install.py --uninstall --no-restart`, 4) `codesign --verify --deep --strict /Applications/Lark.app && open -a /Applications/Lark.app`. If deep verify passes (`valid on disk`) yet launch still hits a cached `syspolicyd` rejection, reboot macOS (or APFS-clone replace `/Applications/Lark.app` to refresh inode and re-register LaunchServices), open unpatched Lark once, then re-inject. |
 | `Permission denied` / `Operation not permitted` writing `lark-api.asar` | macOS App Management TCC blocked remote/unauthorized process | Run `lark-reinject` or `python3 tools/install.py --reapply-all` in a local GUI Terminal granted **System Settings → Privacy & Security → App Management** |
 | Lark shows "提示页面异常" / "Page error" after patching | `lark-api-injected.js` exceeded Lark's `704 KiB` (`0xB0000`) preload ceiling | Update to `v0.2.0+` and re-run `lark-reinject` (bounds embedded payload to `<= 48 KiB` and enforces `640 KiB` max total size) |
-| Plugin disappears after Lark restart | Lark auto-updated and replaced `lark-api.asar` | Run `lark-reinject` (or enable watcher with `python3 tools/install.py --install-watcher`) |
+| Plugin disappears after Lark restart | Lark auto-updated and replaced `lark-api.asar` | Let the updated unpatched Lark open once normally first, then run `lark-reinject` (or ask AI to re-inject) |
 | Key rejected when adding favorite | Key starts with `v2_`, `v3_`, or `img_` (sticker image key, not inline emoji key) | Put sticker keys in a `kind: "sticker-image"` catalog JSON instead of inline Favorites |
 | Tests / local verification | Verify patcher & in-app logic before installing | Run `npm test` (`python3 -m unittest` + `node --test`) |
