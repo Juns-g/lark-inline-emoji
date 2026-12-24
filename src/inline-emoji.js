@@ -23,7 +23,7 @@
 
     var STYLE_ID = 'lark-inline-emoji-style';
     var PORTAL_ID = 'lark-inline-emoji-portal';
-    var VERSION = '0.4.0';
+    var VERSION = '0.4.1';
     var FAV_LS_KEY = 'lark_inline_emoji_favorites_v1';
     var GROUPS_LS_KEY = 'lark_inline_emoji_groups_v1';
     var RECENT_LS_KEY = 'lark_inline_emoji_recent_v1';
@@ -1145,6 +1145,7 @@
       '  --lie-green:#2ea121;',
       '  --lie-danger:#d93025;',
       '  --lie-shadow:0 8px 28px rgba(31,35,41,0.16),0 0 1px rgba(31,35,41,0.12);',
+      '  --lie-quick-shadow:0 2px 8px rgba(31,35,41,0.16),0 0 1px rgba(31,35,41,0.12);',
       '  position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;',
       '  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif;',
       '  color:var(--lie-text);',
@@ -1166,6 +1167,7 @@
       '  --lie-green:#36b34a;',
       '  --lie-danger:#ff7b72;',
       '  --lie-shadow:0 10px 32px rgba(0,0,0,0.46),0 0 1px rgba(255,255,255,0.14);',
+      '  --lie-quick-shadow:0 2px 8px rgba(0,0,0,0.5),0 0 1px rgba(255,255,255,0.14);',
       '}',
       '#' + PORTAL_ID + ' *{box-sizing:border-box;}',
       '#' + PORTAL_ID + ' .lie-fab{',
@@ -1344,13 +1346,16 @@
       '}',
       '#' + PORTAL_ID + ' .lie-toast.lie-show{opacity:1;}',
       '#' + PORTAL_ID + ' .lie-quick-save{',
-      '  position:fixed;display:none;align-items:center;gap:4px;height:26px;padding:0 10px;',
-      '  border-radius:999px;border:1px solid var(--lie-border);background:var(--lie-bg);',
+      '  position:fixed;display:none;align-items:center;gap:4px;height:30px;padding:0 12px;',
+      '  border-radius:8px;border:1px solid var(--lie-border);background:var(--lie-bg);',
       '  color:var(--lie-text);font-size:12px;cursor:pointer;pointer-events:auto;',
-      '  box-shadow:var(--lie-shadow);',
+      '  box-shadow:var(--lie-quick-shadow);max-width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;',
       '}',
       '#' + PORTAL_ID + ' .lie-quick-save.lie-show{display:inline-flex;}',
       '#' + PORTAL_ID + ' .lie-quick-save:hover{background:var(--lie-surface);}',
+      '#' + PORTAL_ID + ' .lie-quick-save .lie-fab-star{flex:0 0 auto;}',
+      '#' + PORTAL_ID + ' .lie-quick-save[data-saved="true"] .lie-fab-star{color:var(--lie-green);}',
+      '#' + PORTAL_ID + ' .lie-quick-save-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
     ].join('\n');
 
     // ---------- React fiber bridge (read-only) ----------
@@ -1584,8 +1589,16 @@
     var toastEl = null;
     var toastTimer = null;
     var quickSaveEl = null;
-    var quickSaveTimer = null;
+    var quickSaveStarEl = null;
+    var quickSaveTextEl = null;
     var quickSaveTarget = null;
+    var quickSaveX = 0;
+    var quickSaveY = 0;
+    var quickSaveAnchored = false;
+    var quickSaveRaf = 0;
+    var quickSaveMutRaf = 0;
+    var quickSaveTimers = [];
+    var quickSaveObserver = null;
     var groupButtons = [];
     var gridEntries = [];
     var gridScroll;
@@ -1668,7 +1681,12 @@
       quickSaveEl = document.createElement('button');
       quickSaveEl.type = 'button';
       quickSaveEl.className = 'lie-quick-save';
-      quickSaveEl.innerHTML = '<span class="lie-fab-star">★</span><span>收藏行内表情</span>';
+      quickSaveStarEl = document.createElement('span');
+      quickSaveStarEl.className = 'lie-fab-star';
+      quickSaveTextEl = document.createElement('span');
+      quickSaveTextEl.className = 'lie-quick-save-text';
+      quickSaveEl.appendChild(quickSaveStarEl);
+      quickSaveEl.appendChild(quickSaveTextEl);
       quickSaveEl.addEventListener('mousedown', function (e) {
         e.preventDefault();
         e.stopPropagation();
@@ -1698,24 +1716,119 @@
       document.body.appendChild(portalEl);
     }
 
+    var NATIVE_MENU_SELECTOR = '.messenger__context-menu,.ud__context-menu__wrap,.ud__context-menu__overlay,.message-action-menu,.message-menu,.ud__dropdown__menu,.ud__menu:not(.ud__menu-hidden),[role="menu"]';
+
+    function computeQuickSaveRect(x, y, pw, ph, vw, vh, mr) {
+      var m = 8, g = 8, l, t, S, cl = function (v, max) { return Math.max(m, Math.min(max, v)); };
+      x = +x || 0; y = +y || 0; vw = +vw || 0; vh = +vh || 0;
+      pw = Math.max(0, Math.round(pw || 0)); ph = Math.max(0, Math.round(ph || 0));
+      var maxL = Math.max(m, vw - pw - m), maxT = Math.max(m, vh - ph - m);
+      if (!mr || !(mr.width >= 60) || !(mr.height >= 36)) {
+        l = cl(x + 12, maxL); t = y - ph - 12 >= m ? cl(y - ph - 12, maxT) : cl(y + 12, maxT);
+      } else {
+        var ml = +mr.left || 0, mt = +mr.top || 0, r = ml + (+mr.width || 0), b = mt + (+mr.height || 0);
+        var mlc = cl(ml, maxL), st = cl(y - ph / 2, maxT), i;
+        if (mt - g - ph >= m) { l = mlc; t = mt - g - ph; }
+        else if (b + g + ph <= vh - m) { l = mlc; t = b + g; }
+        else if (r + g + pw <= vw - m) { l = r + g; t = st; }
+        else if (ml - g - pw >= m) { l = ml - g - pw; t = st; }
+        else {
+          S = [mt - m - g, vh - m - b - g, vw - m - r - g, ml - g - m]; i = S[0] >= S[1] ? 0 : 1;
+          if (S[2] > S[i]) i = 2; if (S[3] > S[i]) i = 3;
+          l = i === 2 ? cl(r + g, maxL) : i === 3 ? cl(ml - g - pw, maxL) : mlc;
+          t = i === 0 ? cl(mt - g - ph, maxT) : i === 1 ? cl(b + g, maxT) : st;
+        }
+      }
+      return { left: Math.round(l), top: Math.round(t), width: pw, height: ph };
+    }
+
+    function findNativeContextMenu(x, y) {
+      var list, near = [], i, el, r, n, cs, st, d, v, o, dx, dy, dist, vw = +window.innerWidth || 0, vh = +window.innerHeight || 0;
+      try { list = document.querySelectorAll(NATIVE_MENU_SELECTOR); } catch (e) { return null; }
+      for (i = 0; list && i < list.length; i++) {
+        el = list[i]; r = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (!r || !(r.width >= 60) || !(r.height >= 36) || (vw && r.width > vw * .75) || (vh && r.height > vh * .92)) continue;
+        for (n = el; n; n = n.parentNode) if (n.id === PORTAL_ID || (n.classList && (n.classList.contains('ud__context-menu__mask') || n.classList.contains('ud__menu-hidden'))) || /ud__context-menu__mask|ud__menu-hidden/.test(n.className || '')) break;
+        if (n) continue;
+        cs = window.getComputedStyle ? window.getComputedStyle(el) : null; st = el.style || {};
+        d = (cs && cs.display) || st.display; v = (cs && cs.visibility) || st.visibility;
+        o = cs && cs.opacity !== undefined && cs.opacity !== '' ? cs.opacity : st.opacity;
+        if (d === 'none' || v === 'hidden' || o === '0' || (o !== undefined && o !== '' && +o === 0)) continue;
+        dx = x < r.left ? r.left - x : x > r.left + r.width ? x - r.left - r.width : 0;
+        dy = y < r.top ? r.top - y : y > r.top + r.height ? y - r.top - r.height : 0;
+        dist = dx * dx + dy * dy;
+        if (dist <= 9216) near.push([r.width * r.height, el]);
+      }
+      if (!near.length) return null;
+      var best = near[0];
+      for (i = 1; i < near.length; i++) if (near[i][0] > best[0]) best = near[i];
+      return best[1];
+    }
+
+    function quickSaveInPortal(node) {
+      for (var n = node; n; n = n.parentNode) if (n.id === PORTAL_ID) return true;
+      return false;
+    }
+
     function hideQuickSave() {
-      if (quickSaveEl) quickSaveEl.classList.remove('lie-show');
-      if (quickSaveTimer) clearTimeout(quickSaveTimer);
-      quickSaveTarget = null;
+      quickSaveTimers.forEach(function (id) { clearTimeout(id); }); quickSaveTimers = [];
+      if (window.cancelAnimationFrame) {
+        if (quickSaveRaf) window.cancelAnimationFrame(quickSaveRaf);
+        if (quickSaveMutRaf) window.cancelAnimationFrame(quickSaveMutRaf);
+      }
+      quickSaveRaf = 0; quickSaveMutRaf = 0;
+      if (quickSaveObserver && quickSaveObserver.disconnect) quickSaveObserver.disconnect(); quickSaveObserver = null;
+      if (quickSaveEl) { quickSaveEl.classList.remove('lie-show'); quickSaveEl.style.visibility = ''; }
+      quickSaveTarget = null; quickSaveAnchored = false;
+    }
+
+    function repositionQuickSave(show) {
+      if (!quickSaveTarget || !quickSaveEl) return;
+      var menu = findNativeContextMenu(quickSaveX, quickSaveY);
+      if (quickSaveAnchored && !menu) { hideQuickSave(); return; }
+      if (menu) quickSaveAnchored = true;
+      var mr = menu ? menu.getBoundingClientRect() : null;
+      var rect = computeQuickSaveRect(quickSaveX, quickSaveY, quickSaveEl.offsetWidth || 160, quickSaveEl.offsetHeight || 30, window.innerWidth || 1280, window.innerHeight || 800, mr);
+      quickSaveEl.style.left = rect.left + 'px'; quickSaveEl.style.top = rect.top + 'px'; quickSaveEl.classList.add('lie-show');
+      if (show && quickSaveEl.style.visibility === 'hidden') quickSaveEl.style.visibility = '';
     }
 
     function showQuickSave(item, x, y) {
-      ensurePortal();
-      bringPortalToFront(false);
-      syncTheme();
-      quickSaveTarget = item;
-      var left = Math.min(window.innerWidth - 132, Math.max(8, x + 8));
-      var top = Math.max(8, y - 34);
-      quickSaveEl.style.left = left + 'px';
-      quickSaveEl.style.top = top + 'px';
-      quickSaveEl.classList.add('lie-show');
-      if (quickSaveTimer) clearTimeout(quickSaveTimer);
-      quickSaveTimer = setTimeout(hideQuickSave, 4500);
+      ensurePortal(); if (!quickSaveEl) return;
+      bringPortalToFront(false); syncTheme(); hideQuickSave();
+      quickSaveX = +x || 0; quickSaveY = +y || 0; quickSaveTarget = item;
+      var saved = state.favorites.some(function (f) { return f.key === item.key; }), label = cleanLabel(item.label) || item.key || '';
+      quickSaveStarEl.textContent = saved ? '✓' : '★';
+      quickSaveTextEl.textContent = (saved ? '已收藏「' : '收藏「') + label + '」';
+      quickSaveEl.setAttribute('data-saved', saved ? 'true' : 'false');
+      var defer = !TEST_MODE && typeof window.requestAnimationFrame === 'function';
+      quickSaveEl.style.visibility = defer ? 'hidden' : ''; quickSaveEl.classList.add('lie-show');
+      if (defer) quickSaveRaf = window.requestAnimationFrame(function () { quickSaveRaf = 0; repositionQuickSave(true); });
+      else repositionQuickSave(true);
+      [35, 100, 220].forEach(function (ms) { quickSaveTimers.push(setTimeout(function () { repositionQuickSave(false); }, ms)); });
+      quickSaveTimers.push(setTimeout(hideQuickSave, 4500));
+      if (!quickSaveObserver && window.MutationObserver && document.body) {
+        try {
+          quickSaveObserver = new window.MutationObserver(function (records) {
+            if (!quickSaveTarget) return;
+            var relevant = !records || !records.length;
+            for (var i = 0; !relevant && i < records.length; i++) {
+              if (!records[i] || !quickSaveInPortal(records[i].target)) relevant = true;
+            }
+            if (!relevant) return;
+            if (!TEST_MODE && typeof window.requestAnimationFrame === 'function') {
+              if (quickSaveMutRaf) return;
+              quickSaveMutRaf = window.requestAnimationFrame(function () {
+                quickSaveMutRaf = 0;
+                if (quickSaveTarget) repositionQuickSave(false);
+              });
+              return;
+            }
+            repositionQuickSave(false);
+          });
+          quickSaveObserver.observe(document.body, { childList: true, subtree: true });
+        } catch (e) { quickSaveObserver = null; }
+      }
     }
 
     function syncTheme() {
@@ -3175,6 +3288,8 @@
         'keydown',
         function (e) {
           if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+          var key = String(e.key || '').toLowerCase();
+          if ((key === 'escape' || key === 'esc' || e.keyCode === 27) && quickSaveEl && quickSaveEl.classList.contains('lie-show')) hideQuickSave();
           if (e.altKey && e.shiftKey && (e.code === 'KeyE' || e.key === 'E' || e.key === 'e')) {
             e.preventDefault();
             e.stopPropagation();
@@ -3214,6 +3329,14 @@
         },
         true
       );
+
+      document.addEventListener('scroll', function (e) {
+        if (!quickSaveEl || !quickSaveEl.classList.contains('lie-show')) return;
+        var t = e && e.target;
+        if (quickSaveInPortal(t)) return;
+        if (t && t.closest && t.closest(NATIVE_MENU_SELECTOR)) return;
+        hideQuickSave();
+      }, true);
 
       // Periodic lightweight sync with native .emoji-panel visibility & position
       function tick() {
@@ -3270,6 +3393,10 @@
       resolvePackUrl: resolvePackUrl,
     };
     if (TEST_MODE) {
+      window.__testHooks = {
+        computeQuickSaveRect: computeQuickSaveRect,
+        findNativeContextMenu: findNativeContextMenu,
+      };
       window.__LARK_INLINE_EMOJI_START__ = start;
       Object.assign(window.__LARK_INLINE_EMOJI_UTILS__, {
         cleanLabel: cleanLabel,

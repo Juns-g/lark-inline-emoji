@@ -41,6 +41,8 @@ function loadPluginInSandbox(overrides = {}) {
 }
 
 const plain = (value) => JSON.parse(JSON.stringify(value));
+const overlapArea = (a, b) => Math.max(0, Math.min(a.left + a.width, b.left + b.width) - Math.max(a.left, b.left)) *
+  Math.max(0, Math.min(a.top + a.height, b.top + b.height) - Math.max(a.top, b.top));
 const inlinePack = {
   id: 'cats', name: 'Cats', kind: 'inline',
   groups: [{ id: 'thinking', name: 'Thinking', items: [{ key: '7000000000000000001', label: '思考猫' }] }],
@@ -508,7 +510,7 @@ test('live bundle data takes precedence over late embedded bundle without clobbe
 
   win.__LARK_INLINE_EMOJI_START__();
   const api = win.__LARK_INLINE_EMOJI__;
-  assert.equal(api.version, '0.4.0');
+  assert.equal(api.version, '0.4.1');
   assert.equal(typeof api.open, 'function');
   assert.equal(typeof api.close, 'function');
   assert.equal(typeof api.insertInlineEmoji, 'function');
@@ -1306,6 +1308,208 @@ test('panel contextmenu toggles favorite, stops propagation and does not show th
   assert.equal(api.state.favorites.length, 0);
   assert.match(toast.textContent, /已取消收藏/);
   assert.equal(capsule.classList.contains('lie-show'), false);
+});
+
+test('computeQuickSaveRect places the pill on four menu sides without overlap and clamps fallbacks', () => {
+  const { sandbox } = loadPluginInSandbox({ innerWidth: 1280, innerHeight: 800 });
+  const hooks = sandbox.__testHooks;
+  assert.equal(typeof hooks.computeQuickSaveRect, 'function');
+  assert.equal(typeof hooks.findNativeContextMenu, 'function');
+  const calc = (x, y, pw, ph, vw, vh, menu) => plain(hooks.computeQuickSaveRect(x, y, pw, ph, vw, vh, menu));
+
+  const up = { left: 420, top: 300, width: 200, height: 220 };
+  const upRect = calc(500, 330, 160, 30, 1280, 800, up);
+  assert.deepEqual(upRect, { left: 420, top: 262, width: 160, height: 30 });
+  assert.equal(overlapArea(upRect, up), 0);
+
+  const down = { left: 420, top: 20, width: 200, height: 120 };
+  const downRect = calc(500, 50, 160, 30, 1280, 800, down);
+  assert.deepEqual(downRect, { left: 420, top: 148, width: 160, height: 30 });
+  assert.equal(overlapArea(downRect, down), 0);
+
+  const right = { left: 100, top: 20, width: 180, height: 340 };
+  const rightRect = calc(200, 200, 160, 30, 600, 400, right);
+  assert.deepEqual(rightRect, { left: 288, top: 185, width: 160, height: 30 });
+  assert.equal(overlapArea(rightRect, right), 0);
+
+  const left = { left: 400, top: 20, width: 160, height: 340 };
+  const leftRect = calc(460, 200, 160, 30, 600, 400, left);
+  assert.deepEqual(leftRect, { left: 232, top: 185, width: 160, height: 30 });
+  assert.equal(overlapArea(leftRect, left), 0);
+
+  const narrow = calc(150, 150, 120, 30, 400, 300, { left: 80, top: 30, width: 200, height: 240 });
+  assert.deepEqual(narrow, { left: 272, top: 135, width: 120, height: 30 });
+  assert.ok(narrow.left >= 8 && narrow.top >= 8 && narrow.left + narrow.width <= 392 && narrow.top + narrow.height <= 292);
+
+  assert.deepEqual(calc(500, 400, 160, 30, 1280, 800, null), { left: 512, top: 358, width: 160, height: 30 });
+  assert.deepEqual(calc(5, 20, 160, 30, 1280, 800), { left: 17, top: 32, width: 160, height: 30 });
+  assert.deepEqual(calc(1275, 790, 160, 30, 1280, 800), { left: 1112, top: 748, width: 160, height: 30 });
+  assert.deepEqual(calc(500, 50, 160, 30, 1280, 800, { left: 1250, top: 8, width: 200, height: 100 }), { left: 1112, top: 116, width: 160, height: 30 });
+  assert.deepEqual(calc(50, 50, 100, 30, 300, 300, { left: 10, top: 10, width: 260, height: 260 }), { left: 10, top: 262, width: 100, height: 30 });
+});
+
+test('findNativeContextMenu ignores masks and hidden nodes and prefers nearby outer menu containers', () => {
+  const { sandbox } = loadPluginInSandbox({ innerWidth: 1280, innerHeight: 800 });
+  const doc = sandbox.document;
+  const hooks = sandbox.__testHooks;
+  let candidates = [];
+  let selectorSeen = '';
+  doc.querySelectorAll = (selector) => { selectorSeen = selector; return candidates; };
+  sandbox.getComputedStyle = (el) => el.computed || {};
+  const makeMenu = (className, rect, options = {}) => {
+    const node = fakeNode('div', options.attrs || {});
+    node.className = className;
+    node.getBoundingClientRect = () => rect;
+    Object.assign(node.style, options.style || {});
+    if (options.computed) node.computed = options.computed;
+    if (options.parent) node.parentNode = options.parent;
+    return node;
+  };
+  const portal = fakeNode('div');
+  portal.id = 'lark-inline-emoji-portal';
+  candidates = [
+    makeMenu('ud__context-menu__mask', { left: 100, top: 100, width: 220, height: 160 }),
+    makeMenu('ud__context-menu__overlay', { left: 0, top: 0, width: 1200, height: 780 }),
+    makeMenu('ud__dropdown__menu', { left: 100, top: 100, width: 220, height: 160 }, { style: { display: 'none' } }),
+    makeMenu('ud__dropdown__menu', { left: 100, top: 100, width: 220, height: 160 }, { style: { visibility: 'hidden' } }),
+    makeMenu('message-menu', { left: 100, top: 100, width: 220, height: 160 }, { computed: { opacity: '0' } }),
+    makeMenu('ud__menu ud__menu-hidden', { left: 100, top: 100, width: 220, height: 160 }),
+    makeMenu('ud__context-menu__wrap', { left: 100, top: 100, width: 59, height: 160 }),
+    makeMenu('messenger__context-menu', { left: 100, top: 100, width: 220, height: 160 }, { parent: portal }),
+  ];
+  assert.equal(hooks.findNativeContextMenu(110, 110), null);
+  for (const selector of [
+    '.messenger__context-menu', '.ud__context-menu__wrap', '.ud__context-menu__overlay',
+    '.message-action-menu', '.message-menu', '.ud__dropdown__menu',
+    '.ud__menu:not(.ud__menu-hidden)', '[role="menu"]',
+  ]) assert.ok(selectorSeen.includes(selector), `missing selector ${selector}`);
+
+  const wrap = makeMenu('ud__context-menu__wrap', { left: 100, top: 100, width: 220, height: 160 });
+  const messenger = makeMenu('messenger__context-menu', { left: 100, top: 100, width: 220, height: 160 });
+  const role = makeMenu('', { left: 100, top: 100, width: 220, height: 160 }, { attrs: { role: 'menu' } });
+  for (const node of [wrap, messenger, role]) {
+    candidates = [node];
+    assert.equal(hooks.findNativeContextMenu(110, 110), node);
+  }
+
+  const outer = makeMenu('ud__context-menu__wrap', { left: 80, top: 80, width: 260, height: 300 });
+  const inner = makeMenu('ud__dropdown__menu', { left: 82, top: 82, width: 256, height: 296 });
+  candidates = [inner, outer];
+  assert.equal(hooks.findNativeContextMenu(110, 110), outer);
+
+  const near = makeMenu('ud__context-menu__wrap', { left: 90, top: 90, width: 100, height: 80 });
+  const far = makeMenu('messenger__context-menu', { left: 500, top: 500, width: 400, height: 300 });
+  candidates = [far, near];
+  assert.equal(hooks.findNativeContextMenu(110, 110), near);
+
+  const unrelatedRole = makeMenu('', { left: 500, top: 400, width: 200, height: 160 }, { attrs: { role: 'menu' } });
+  candidates = [unrelatedRole];
+  assert.equal(hooks.findNativeContextMenu(110, 110), null);
+});
+
+test('quick-save pill follows async native menu, repositions without overlap and closes with its lifecycle', () => {
+  const timers = new Map();
+  let timerSeq = 0;
+  const fakeSetTimeout = (fn, ms) => { const id = ++timerSeq; timers.set(id, { fn, ms }); return id; };
+  const clearTimer = (id) => { timers.delete(id); };
+  const observers = [];
+  class FakeMutationObserver {
+    constructor(callback) { this.callback = callback; this.disconnected = false; observers.push(this); }
+    observe(target, options) { this.target = target; this.options = options; }
+    disconnect() { this.disconnected = true; }
+  }
+  const ctx = startPlugin({
+    innerWidth: 1280, innerHeight: 800, setTimeout: fakeSetTimeout, clearTimeout: clearTimer,
+    MutationObserver: FakeMutationObserver,
+  });
+  ctx.api.close();
+  timers.clear();
+  const doc = ctx.sandbox.document;
+  const portal = doc.body.children[0];
+  const quickSaveEl = portal.children[2];
+  let menus = [];
+  doc.querySelectorAll = () => menus;
+  const quickDelays = () => [...timers.values()].map((t) => t.ms).filter((ms) => [35, 100, 220, 4500].includes(ms)).sort((a, b) => a - b);
+  const emoji = fakeNode('span', { 'data-lark-emoji-key': 'WAVE', title: '宽幅表情' });
+  emoji.closest = (selector) => selector === '[data-lark-emoji-key]' ? emoji : null;
+  const openQuickSave = () => ctx.listeners.get('contextmenu')({ target: emoji, clientX: 840, clientY: 360 });
+  const menu = fakeNode('div');
+  menu.className = 'messenger__context-menu';
+  menu.getBoundingClientRect = () => ({ left: 800, top: 200, width: 220, height: 220 });
+  menu.closest = (selector) => selector.includes('messenger__context-menu') ? menu : null;
+
+  openQuickSave();
+  assert.equal(quickSaveEl.classList.contains('lie-show'), true);
+  const [starEl, textEl] = quickSaveEl.children;
+  assert.equal(quickSaveEl.children.length, 2);
+  assert.equal(starEl.className, 'lie-fab-star');
+  assert.equal(textEl.className, 'lie-quick-save-text');
+  assert.equal(starEl.textContent, '★');
+  assert.equal(textEl.textContent, '收藏「宽幅表情」');
+  assert.equal(quickSaveEl.getAttribute('data-saved'), 'false');
+  assert.equal(quickSaveEl.style.left, '852px');
+  assert.equal(quickSaveEl.style.top, '318px');
+  assert.deepEqual(quickDelays(), [35, 100, 220, 4500]);
+  assert.equal(observers[observers.length - 1].disconnected, false);
+  quickSaveEl.events.click(event);
+  assert.equal(ctx.api.state.favorites.length, 1);
+  assert.equal(quickSaveEl.classList.contains('lie-show'), false);
+  assert.deepEqual(quickDelays(), []);
+  assert.equal(observers[observers.length - 1].disconnected, true);
+  timers.clear();
+
+  menus = [];
+  openQuickSave();
+  assert.equal(quickSaveEl.children[0], starEl);
+  assert.equal(quickSaveEl.children[1], textEl);
+  assert.equal(starEl.textContent, '✓');
+  assert.equal(textEl.textContent, '已收藏「宽幅表情」');
+  assert.equal(quickSaveEl.getAttribute('data-saved'), 'true');
+  const observer = observers[observers.length - 1];
+  assert.equal(observer.options.childList, true);
+  assert.equal(observer.options.subtree, true);
+  menus = [menu];
+  [...timers.values()].find((t) => t.ms === 35).fn();
+  assert.equal(quickSaveEl.style.left, '800px');
+  assert.equal(quickSaveEl.style.top, '162px');
+  const menuRect = menu.getBoundingClientRect();
+  const pillRect = { left: 800, top: 162, width: 160, height: 30 };
+  assert.equal(overlapArea(pillRect, menuRect), 0);
+
+  menus = [];
+  observer.callback([{ target: quickSaveEl }]);
+  assert.equal(quickSaveEl.classList.contains('lie-show'), true);
+  observer.callback([{ target: doc.body }]);
+  assert.equal(quickSaveEl.classList.contains('lie-show'), false);
+  assert.equal(observer.disconnected, true);
+  assert.deepEqual(quickDelays(), []);
+
+  menus = [menu];
+  openQuickSave();
+  ctx.listeners.get('scroll')({ target: quickSaveEl });
+  assert.equal(quickSaveEl.classList.contains('lie-show'), true);
+  ctx.listeners.get('scroll')({ target: menu });
+  assert.equal(quickSaveEl.classList.contains('lie-show'), true);
+  ctx.listeners.get('scroll')({ target: doc.body });
+  assert.equal(quickSaveEl.classList.contains('lie-show'), false);
+  assert.equal(observers[observers.length - 1].disconnected, true);
+  assert.deepEqual(quickDelays(), []);
+
+  menus = [menu];
+  openQuickSave();
+  ctx.listeners.get('keydown')({ key: 'Escape', keyCode: 27, defaultPrevented: false, target: quickSaveEl, preventDefault() {}, stopPropagation() {} });
+  assert.equal(quickSaveEl.classList.contains('lie-show'), false);
+  assert.equal(observers[observers.length - 1].disconnected, true);
+  assert.deepEqual(quickDelays(), []);
+
+  const styleEl = findNode(doc.head, (n) => n.id === 'lark-inline-emoji-style');
+  const quickCss = styleEl.textContent.match(/\.lie-quick-save\{[^}]*\}/)[0];
+  for (const decl of ['height:30px', 'padding:0 12px', 'border-radius:8px', 'max-width:220px', 'white-space:nowrap', 'overflow:hidden', 'text-overflow:ellipsis', 'box-shadow:var(--lie-quick-shadow)']) {
+    assert.ok(quickCss.includes(decl), `missing CSS ${decl}`);
+  }
+  assert.match(styleEl.textContent, /--lie-quick-shadow:0 2px 8px/);
+  assert.match(styleEl.textContent, /\.lie-quick-save-text\{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\}/);
+  assert.match(styleEl.textContent, /\.lie-quick-save\[data-saved="true"\] \.lie-fab-star\{color:var\(--lie-green\);\}/);
 });
 
 test('preview fails after native and CDN, retries only failed images, and offline switch persists across reload', () => {
