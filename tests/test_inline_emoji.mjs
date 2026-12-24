@@ -37,7 +37,7 @@ function loadPluginInSandbox(overrides = {}) {
   sandbox.window = sandbox;
   sandbox.__LARK_INLINE_EMOJI_TEST__ = true;
   vm.runInNewContext(SOURCE, sandbox, { filename: 'src/inline-emoji.js' });
-  return { utils: sandbox.__LARK_INLINE_EMOJI_UTILS__, sandbox, storage };
+  return { utils: sandbox.__LARK_INLINE_EMOJI_UTILS__, sandbox, storage, listeners };
 }
 
 const plain = (value) => JSON.parse(JSON.stringify(value));
@@ -122,23 +122,50 @@ const registry = { v: 1, id: 'main', name: 'Examples', packs: [
 
 function fakeNode(tag, attrs = {}, text = '') {
   const classes = new Set();
-  return {
-    tagName: tag.toUpperCase(), attrs, textContent: text, children: [], events: {}, style: {}, value: '',
-    classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c) },
-    set innerHTML(value) { this.markup = value; this.children = []; },
+  const node = {
+    tagName: tag.toUpperCase(), attrs, textContent: text, children: [], events: {}, style: {}, value: '', parentNode: null,
+    classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c) || !!node.className?.split(' ').includes(c) },
+    set innerHTML(value) {
+      this.markup = value;
+      this.children.forEach((child) => { child.parentNode = null; });
+      this.children = [];
+    },
     setAttribute(key, value) { this.attrs[key] = value; },
+    removeAttribute(key) { delete this.attrs[key]; if (key === 'src') this.src = ''; },
     getAttribute(key) { return this.attrs[key] ?? null; },
-    appendChild(child) { this.children.push(child); },
+    appendChild(child) { child.parentNode = this; this.children.push(child); },
+    insertBefore(child) { child.parentNode = this; this.children.unshift(child); },
+    replaceChild(next, prev) {
+      const index = this.children.indexOf(prev);
+      assert.notEqual(index, -1);
+      prev.parentNode = null;
+      next.parentNode = this;
+      this.children[index] = next;
+      return prev;
+    },
+    contains(target) { return this === target || this.children.some((child) => child.contains(target)); },
     addEventListener(type, handler) { this.events[type] = handler; },
-    querySelector() { return null; },
+    querySelector(selector) {
+      const [first, rest] = selector.split(' ');
+      const found = findNode(this, (n) => first.startsWith('.') ? n.className?.split(' ').includes(first.slice(1)) : n.tagName === first.toUpperCase());
+      return rest && found ? found.querySelector(rest) : found;
+    },
+    click() { this.events.click?.(event); },
+    scrollIntoView(options) { this.revealed = options; },
     setRangeText(value, start = 0, end = 0) { this.value = this.value.slice(0, start) + value + this.value.slice(end); },
   };
+  return node;
 }
 
 function startPlugin(overrides = {}, template) {
   const ctx = loadPluginInSandbox({ setTimeout: () => 0, ...overrides });
   const doc = ctx.sandbox.document;
-  doc.createElement = (tag) => tag === 'template' && template ? template : fakeNode(tag);
+  doc.createElement = (tag) => {
+    if (tag === 'template' && template) return template;
+    const node = fakeNode(tag);
+    node.focus = () => { doc.activeElement = node; node.events.focus?.(); };
+    return node;
+  };
   doc.head = fakeNode('head');
   doc.body = fakeNode('body');
   doc.documentElement = fakeNode('html');
@@ -481,7 +508,7 @@ test('live bundle data takes precedence over late embedded bundle without clobbe
 
   win.__LARK_INLINE_EMOJI_START__();
   const api = win.__LARK_INLINE_EMOJI__;
-  assert.equal(api.version, '0.3.2');
+  assert.equal(api.version, '0.4.0');
   assert.equal(typeof api.open, 'function');
   assert.equal(typeof api.close, 'function');
   assert.equal(typeof api.insertInlineEmoji, 'function');
@@ -778,4 +805,713 @@ test('broken image falls back from native-resource to CDN and finally to text sp
   assert.equal(findNode(panel, (n) => n.tagName === 'IMG'), undefined);
   const fb = findNode(panel, (n) => n.className === 'lie-fallback');
   assert.equal(fb.textContent, 'WidePill');
+});
+
+const FAV_KEY = 'lark_inline_emoji_favorites_v1';
+const GROUP_KEY = 'lark_inline_emoji_groups_v1';
+const RECENT_KEY = 'lark_inline_emoji_recent_v1';
+const REMOTE_KEY = 'lark_inline_emoji_remote_preview_v1';
+const collect = (node, match) => (match(node) ? [node] : []).concat(node.children.flatMap((child) => collect(child, match)));
+const labels = (panel) => collect(panel, (n) => n.className === 'lie-label').map((n) => n.textContent);
+const cells = (panel) => collect(panel, (n) => n.className === 'lie-cell');
+const focused = (panel) => cells(panel).findIndex((n) => n.getAttribute('data-focused') === 'true');
+const searchFor = (panel, value) => {
+  const search = findNode(panel, (n) => n.className === 'lie-search');
+  search.value = value;
+  search.events.input();
+};
+const press = (ctx, key, options = {}) => {
+  const result = { prevented: false, stopped: false };
+  ctx.listeners.get('keydown')({ key, target: ctx.sandbox.document.activeElement,
+    preventDefault() { result.prevented = true; }, stopPropagation() { result.stopped = true; }, ...options });
+  assert.equal(result.prevented, result.stopped);
+  return result.prevented;
+};
+function submitImport(panel, text, group = '') {
+  click(panel, '+ 导入');
+  const area = findNode(panel, (n) => n.tagName === 'TEXTAREA');
+  area.value = text;
+  area.events.input();
+  findNode(panel, (n) => n.getAttribute('aria-label') === '目标分组').value = group;
+  findNode(panel, (n) => n.className === 'lie-add-form lie-import-form').events.submit(event);
+}
+
+function submitGroupName(panel, name) {
+  const form = findNode(panel, (n) => n.className === 'lie-add-form lie-group-form');
+  const input = findNode(form, (n) => n.getAttribute('aria-label') === '分组名称');
+  input.value = name;
+  form.events.submit(event);
+  return input;
+}
+
+const naiDirectory = [
+  { name: '礼貌', items: [{ id: '7719483873306153521', name: '礼貌的开心', imageKey: 'v3_happy' }] },
+  { name: 'ego meme', items: [{ id: '7719585957715923504', name: '已失去超能力', imageKey: 'v3_wide' }] },
+];
+
+test('favorite groups add, rename, assign, unassign, export, reload and delete without removing favorites', async () => {
+  const old = [{ key: 'WAVE', label: '老收藏', addedAt: 17, imageKey: 'v3_wave', imageUrl: '' }];
+  const shared = new Map([[FAV_KEY, JSON.stringify(old)]]);
+  const localStorage = { getItem: (k) => shared.get(k), setItem: (k, v) => shared.set(k, v) };
+  const copied = [];
+  const ctx = startPlugin({ localStorage, navigator: { platform: 'MacIntel', clipboard: { writeText: async (v) => copied.push(v) } } });
+  const { panel, api } = ctx;
+  assert.deepEqual(plain(api.state.favorites), old);
+  assert.deepEqual(JSON.parse(shared.get(FAV_KEY)), old);
+  assert.equal(panel.style.width, '460px');
+  function saveGroup(name) {
+    const form = findNode(panel, (n) => n.className === 'lie-add-form lie-group-form');
+    findNode(form, (n) => n.getAttribute('aria-label') === '分组名称').value = name;
+    form.events.submit(event);
+  }
+  click(panel, '+ 新建分组');
+  saveGroup('待改名');
+  const id = api.state.favoriteGroupId;
+  click(panel, '重命名');
+  saveGroup('打工');
+  assert.equal(api.state.favoriteGroupId, id);
+  click(panel, '全部');
+  click(panel, '管理');
+  function membership(label, expected) {
+    const select = findNode(panel, (n) => n.getAttribute('aria-label') === '调整「' + label + '」的分组');
+    assert.ok(select.children.some((n) => n.textContent === expected));
+    select.value = id;
+    select.events.change();
+  }
+  membership('老收藏', '加入 打工');
+  assert.ok(findNode(button(panel, '打工 (1)'), (n) => n.tagName === 'IMG'));
+  membership('老收藏', '移出 打工');
+  assert.equal(api.state.favorites.length, 1);
+  membership('老收藏', '加入 打工');
+  panel.querySelector('.lie-search').focus();
+  assert.equal(press(ctx, '1', { metaKey: true }), true);
+  assert.equal(api.state.favoriteGroupId, id);
+  click(panel, '导出');
+  await flush();
+  assert.deepEqual(JSON.parse(copied[0]), { items: old, groups: [{ id, name: '打工', keys: ['WAVE'] }] });
+  const reloaded = startPlugin({ localStorage });
+  click(reloaded.panel, '打工 (1)');
+  assert.deepEqual(labels(reloaded.panel), ['老收藏']);
+  click(reloaded.panel, '删除分组');
+  assert.deepEqual(JSON.parse(shared.get(GROUP_KEY)), []);
+  assert.deepEqual(plain(reloaded.api.state.favorites), old);
+  const restored = startPlugin();
+  submitImport(restored.panel, copied[0]);
+  assert.deepEqual(plain(restored.api.state.groups), [{ id, name: '打工', keys: ['WAVE'] }]);
+  submitImport(restored.panel, 'SMILE=笑', '打工');
+  assert.equal(restored.api.state.groups.length, 1);
+  assert.deepEqual(plain(restored.api.state.groups[0].keys), ['WAVE', 'SMILE']);
+  submitImport(restored.panel, '[{"key":"HI"}]', '新组');
+  assert.deepEqual(labels(restored.panel), ['HI']);
+  submitImport(restored.panel, '{"items":[{"key":"OK"}]}');
+  assert.equal(restored.api.state.groups.some((g) => g.keys.includes('OK')), false);
+});
+
+test('bracketed group names survive create, rename, import and reload without conflating IDs', () => {
+  const shared = new Map();
+  const localStorage = { getItem: (key) => shared.get(key), setItem: (key, value) => shared.set(key, value) };
+  const { api, panel } = startPlugin({ localStorage });
+  for (const name of ['工作', '[工作]', '暂存']) {
+    click(panel, '+ 新建分组');
+    submitGroupName(panel, name);
+  }
+  const renamedId = api.state.favoriteGroupId;
+  click(panel, '重命名');
+  assert.doesNotThrow(() => submitGroupName(panel, '  [[工作]]  '));
+  assert.equal(api.state.favoriteGroupId, renamedId);
+  click(panel, '+ 新建分组');
+  assert.doesNotThrow(() => submitGroupName(panel, '[[工作]]'));
+  assert.equal(api.state.groups.length, 3);
+  submitGroupName(panel, '临时');
+  click(panel, '重命名');
+  submitGroupName(panel, '长'.repeat(42));
+  assert.equal(api.state.groups.at(-1).name, '长'.repeat(40));
+  submitImport(panel, 'WAVE=挥手', ' [[工作]] ');
+  const reloaded = startPlugin({ localStorage });
+  assert.deepEqual(plain(reloaded.api.state.groups.map((g) => g.name)), ['工作', '[工作]', '[[工作]]', '长'.repeat(40)]);
+  assert.deepEqual(plain(reloaded.api.state.groups[2]), { id: renamedId, name: '[[工作]]', keys: ['WAVE'] });
+  const newest = startPlugin();
+  click(newest.panel, '+ 新建分组');
+  assert.doesNotThrow(() => submitGroupName(newest.panel, '[[工作]]'));
+  assert.equal(newest.api.state.groups[0].name, '[[工作]]');
+  const directory = ['工作', '[工作]', '[[工作]]'].map((name, i) => ({ name, items: [{ id: 'KEY' + i, name }] }));
+  submitImport(newest.panel, JSON.stringify(directory));
+  assert.deepEqual(plain(newest.api.state.groups.map((g) => [g.name, g.keys])),
+    [['[[工作]]', ['KEY2']], ['工作', ['KEY0']], ['[工作]', ['KEY1']]]);
+});
+
+test('failed group writes leave create, rename, delete and assignment uncommitted and retain inputs', () => {
+  const old = [{ id: 'keep', name: '保留', keys: [] }];
+  const shared = new Map([[GROUP_KEY, JSON.stringify(old)], [FAV_KEY, JSON.stringify([{ key: 'WAVE', label: '挥手' }])]]);
+  const localStorage = { getItem: (key) => shared.get(key), setItem(key, value) {
+    if (key === GROUP_KEY) throw new Error('QuotaExceededError');
+    shared.set(key, value);
+  } };
+  const { api, panel, toast } = startPlugin({ localStorage });
+  const failed = () => {
+    assert.equal(toast.textContent, '保存分组失败，请检查本地存储空间');
+    assert.deepEqual(plain(api.state.groups), old);
+    assert.deepEqual(JSON.parse(shared.get(GROUP_KEY)), old);
+  };
+  click(panel, '+ 新建分组');
+  const draft = submitGroupName(panel, ' 新建草稿 ');
+  failed();
+  assert.equal(api.state.groupEdit.name, ' 新建草稿 ');
+  assert.ok(panel.contains(draft));
+  click(panel, '取消');
+  click(panel, '保留 (0)');
+  click(panel, '重命名');
+  submitGroupName(panel, '重命名草稿');
+  failed();
+  assert.equal(api.state.groupEdit.name, '重命名草稿');
+  click(panel, '取消');
+  click(panel, '删除分组');
+  failed();
+  assert.equal(api.state.favoriteGroupId, 'keep');
+  click(panel, '全部');
+  click(panel, '管理');
+  const membership = findNode(panel, (n) => n.className === 'lie-membership');
+  membership.value = 'keep';
+  membership.events.change();
+  failed();
+  assert.equal(membership.value, '');
+  assert.equal(api.state.favorites[0].key, 'WAVE');
+});
+
+test('grouped imports retain original storage and retry the draft after either storage key rejects', () => {
+  const groupedJson = '{"items":[{"key":"WAVE"}],"groups":[{"id":"work","name":"[[工作]]","keys":["WAVE"]}]}';
+  for (const [failKey, input, target, hasGroups] of [
+    [GROUP_KEY, 'WAVE=挥手', ' [[工作]] ', true],
+    [FAV_KEY, groupedJson, '', true],
+    [FAV_KEY, groupedJson, '', false],
+  ]) {
+    const oldGroups = hasGroups ? '[ { "id": "old", "name": "原分组", "keys": [] } ]' : null;
+    const shared = new Map(oldGroups ? [[GROUP_KEY, oldGroups]] : []);
+    let blocked = true;
+    const localStorage = { getItem: (key) => shared.get(key) ?? null, removeItem: (key) => shared.delete(key), setItem(key, value) {
+      if (blocked && key === failKey) throw new Error('QuotaExceededError');
+      shared.set(key, value);
+    } };
+    const { api, panel, toast } = startPlugin({ localStorage });
+    submitImport(panel, input, target);
+    assert.equal(toast.textContent, '保存分组失败，请检查本地存储空间');
+    assert.equal(api.state.addingOpen, true);
+    assert.equal(api.state.importDraft, input);
+    assert.equal(api.state.importGroupName, target);
+    assert.deepEqual(plain(api.state.groups), JSON.parse(oldGroups) || []);
+    assert.deepEqual(plain(api.state.favorites), []);
+    assert.equal(shared.get(GROUP_KEY) ?? null, oldGroups);
+    assert.equal(shared.has(FAV_KEY), false);
+    api.renderPanel();
+    const form = findNode(panel, (n) => n.className === 'lie-add-form lie-import-form');
+    assert.equal(form.querySelector('textarea').value, input);
+    assert.equal(findNode(form, (n) => n.getAttribute('aria-label') === '目标分组').value, target);
+    blocked = false;
+    form.events.submit(event);
+    assert.equal(api.state.addingOpen, false);
+    assert.equal(api.state.importDraft, '');
+    assert.deepEqual(JSON.parse(shared.get(GROUP_KEY)).at(-1).keys, ['WAVE']);
+    assert.equal(JSON.parse(shared.get(FAV_KEY))[0].key, 'WAVE');
+  }
+});
+
+test('chat extraction keeps the fiber and installed-catalog fallbacks; grouped imports backfill through the SDK', async () => {
+  const calls = [];
+  const ctx = startPlugin({ LarkAPI: { transport: { callSdkApi: async (_cmd, payload) => {
+    calls.push(plain(payload.triggerKeys));
+    return { data: { emojiResources: { grouped: { key: 'GROUPED', image_key: 'v3_grouped', text: '归组成功' } } } };
+  } } } });
+  const wrapper = fakeNode('span');
+  wrapper.closest = (selector) => selector === '.larkw-emoji__wrapper' ? wrapper : null;
+  wrapper.__reactFiber$test = { memoizedProps: { code: 'FIBER', emoji: { imageKey: 'img_fiber', text: '[纤维表情]' } } };
+  assert.deepEqual(plain(ctx.utils.extractEmojiFromElement(wrapper)), { key: 'FIBER', label: '纤维表情', imageKey: 'img_fiber' });
+  assert.equal(ctx.utils.extractImageKeyFromSrc('native-resource://sdk/image?key=img_test_MIDDLE_WEBP'), 'img_test');
+  delete wrapper.__reactFiber$test;
+  wrapper.id = 'LOCAL';
+  ctx.api.applyBundleData({ catalogs: [{ id: 'local', items: [['LOCAL', 'Local', 'v3_local', 0]] }] }, 'live', true);
+  assert.equal(ctx.utils.extractEmojiFromElement(wrapper).imageKey, 'v3_local');
+
+  submitImport(ctx.panel, 'GROUPED', 'SDK');
+  await flush();
+  assert.deepEqual(calls, [['GROUPED']]);
+  assert.deepEqual(plain(ctx.api.state.groups[0].keys), ['GROUPED']);
+  assert.deepEqual(labels(ctx.panel), ['归组成功']);
+  assert.equal(findNode(ctx.panel, (n) => n.tagName === 'IMG').src, 'native-resource://sdk/image?key=v3_grouped');
+});
+
+test('Naiwa directory retains numeric IDs and group order, supports grouped favorites and local catalogs', async () => {
+  const ctx = startPlugin({ navigator: { platform: 'MacIntel' } });
+  const { panel, api, utils } = ctx;
+  const json = JSON.stringify(naiDirectory);
+  const parsed = utils.parseEmojiImportInput(json);
+  assert.equal(parsed.catalog.kind, 'inline');
+  assert.deepEqual(plain(parsed.inlineItems), naiDirectory.map(({ items: [item] }) => ({ key: item.id, label: item.name, imageKey: item.imageKey })));
+  const remote = utils.normalizeRemoteCatalog(naiDirectory, 'https://market.example.com/naiwa.json');
+  assert.deepEqual(plain(remote.groups.map((g) => g.name)), ['礼貌', 'ego meme']);
+  assert.equal(remote.groups[1].count, 1);
+  assert.equal(remote.items[1].key, naiDirectory[1].items[0].id);
+  assert.equal(utils.parseMarketRegistry(naiDirectory, 'https://market.example.com/naiwa.json').packs[0].count, 2);
+  submitImport(panel, json);
+  assert.deepEqual(plain(api.state.groups.map((g) => g.name)), ['礼貌', 'ego meme']);
+  click(panel, 'ego meme (1)');
+  assert.deepEqual(labels(panel), ['已失去超能力']);
+  click(panel, '全部');
+  searchFor(panel, 'lm');
+  assert.deepEqual(labels(panel), ['礼貌的开心']);
+  click(panel, 'ego meme (1)');
+  assert.deepEqual(labels(panel), []);
+  searchFor(panel, '');
+  click(panel, '+ 导入');
+  const area = findNode(panel, (n) => n.tagName === 'TEXTAREA');
+  area.value = json;
+  area.events.input();
+  await click(panel, '导入为本地词库');
+  assert.equal(api.state.view, 'catalog');
+  assert.equal(api.state.catalogs[0].items.length, 2);
+  assert.deepEqual(labels(panel), ['礼貌的开心', '已失去超能力']);
+  panel.querySelector('.lie-search').focus();
+  assert.equal(press(ctx, '2', { metaKey: true }), true);
+  assert.deepEqual(labels(panel), ['已失去超能力']);
+  searchFor(panel, '4');
+  assert.deepEqual(labels(panel), ['已失去超能力']);
+});
+
+test('recent records only successful inserts, deduplicates to front, caps at 60, persists and clears', async () => {
+  const shared = new Map();
+  const localStorage = { getItem: (k) => shared.get(k), setItem: (k, v) => shared.set(k, v) };
+  const ctx = startPlugin({ localStorage });
+  const { api, panel } = ctx;
+  assert.equal(api.insertInlineEmoji({ key: 'FAILED' }), false);
+  api.state.lastEditor = { execCommand: () => false };
+  assert.equal(api.insertInlineEmoji({ key: 'FAILED' }), false);
+  api.state.lastEditor = { execCommand: () => { throw new Error('failed'); } };
+  assert.equal(api.insertInlineEmoji({ key: 'FAILED' }), false);
+  assert.equal(shared.has(RECENT_KEY), false);
+  const insert = (i) => api.insertInlineEmoji({ key: 'KEY' + i, label: i === 6 ? '开心' : 'Label ' + i, groupName: i === 6 ? '暖暖' : '' });
+  const commands = [];
+  api.state.lastEditor = { execCommand: (...args) => commands.push(args) };
+  for (let i = 0; i < 65; i++) assert.equal(insert(i), true);
+  assert.equal(insert(6), true);
+  assert.equal(commands.length, 66);
+  assert.equal(api.state.recent.length, 60);
+  assert.deepEqual(plain(api.state.recent.slice(0, 3).map((item) => item.key)), ['KEY6', 'KEY64', 'KEY63']);
+  assert.equal(api.state.recent.some((item) => item.key === 'KEY4'), false);
+  assert.equal(new Set(api.state.recent.map((item) => item.key)).size, 60);
+  click(panel, '最近');
+  searchFor(panel, 'kx');
+  assert.deepEqual(labels(panel), ['开心']);
+  const reloaded = startPlugin({ localStorage });
+  click(reloaded.panel, '最近');
+  searchFor(reloaded.panel, 'nuannuan');
+  assert.deepEqual(labels(reloaded.panel), ['开心']);
+  click(reloaded.panel, '清空最近');
+  assert.deepEqual(JSON.parse(shared.get(RECENT_KEY)), []);
+  assert.deepEqual(labels(reloaded.panel), []);
+});
+
+test('Chinese, full pinyin, initials, ID and group-name matching are shared by search views', () => {
+  const { utils } = loadPluginInSandbox();
+  const item = { label: '已失去超能力', key: '7719585957715923504', groupName: '打工喵' };
+  for (const q of ['已失去', 'yishiqu', 'ysq', 'DAGONG', 'dg', '5923504', 'dǎ gōng', '']) assert.equal(utils.matchEmojiQuery(item, q), true, q);
+  for (const [label, queries] of [['奶娃', ['naiwa', 'nw']], ['开心', ['kaixin', 'kx']], ['礼貌', ['limao', 'lm']], ['彳亍', ['chichu', 'cc']]]) {
+    for (const q of queries) assert.equal(utils.matchEmojiQuery({ label }, q), true, `${label} / ${q}`);
+  }
+  assert.equal(utils.matchEmojiQuery(item, 'naiva'), false);
+  assert.equal(utils.matchEmojiQuery(item, '已超能力'), false);
+});
+
+test('All catalogs searches across sources, groups, favorites and stickers, without duplicate inline results', () => {
+  const ctx = startPlugin();
+  const { panel, api } = ctx;
+  submitImport(panel, 'ONLY=不在词库\nWAVE=老收藏名', '奶娃');
+  api.applyBundleData({ catalogs: [
+    { id: 'a', name: '第一册', groups: [{ id: 'g1', name: '礼貌' }, { id: 'g2', name: '开心' }],
+      items: [['WAVE', '新词库名', 'v3_a', 0], ['HI', '开心的猫', 'v3_b', 1]] },
+    { id: 'b', name: '第二册', groups: [{ id: 'g1', name: 'Ego Meme' }],
+      items: [['HI', '开心的猫', 'v3_b', 0], ['BYE', '已失去超能力', 'v3_c', 0]] },
+    { id: 's', name: '贴纸', kind: 'sticker-image', groups: [{ id: 's1', name: '贴纸' }], items: [['v3_s', '开心贴纸', 0]] },
+  ] }, 'live:1', true);
+  click(panel, '已装词库');
+  searchFor(panel, 'ysq');
+  assert.deepEqual(labels(panel), []);
+  click(panel, '全部词库');
+  assert.deepEqual(labels(panel), ['已失去超能力']);
+  searchFor(panel, 'kx');
+  assert.deepEqual(labels(panel), ['开心的猫', '开心贴纸']);
+  assert.ok(findNode(panel, (n) => n.className === 'lie-grid lie-grid--stickers'));
+  searchFor(panel, 'nw');
+  assert.deepEqual(labels(panel).sort(), ['不在词库', '老收藏名']);
+  searchFor(panel, 'lm');
+  assert.deepEqual(labels(panel), ['新词库名']);
+});
+
+test('Mac keyboard flow selects in five-column steps, paginates, inserts without closing, handles IME and group/import hotkeys', () => {
+  const ctx = startPlugin({ navigator: { platform: 'MacIntel' } });
+  const { panel, api } = ctx;
+  const groups = Array.from({ length: 9 }, (_, i) => ({ id: 'g' + (i + 1), name: '组' + (i + 1) }));
+  const commands = [];
+  api.applyBundleData({ catalogs: [{ id: 'keytest', name: '快捷键', groups,
+    items: Array.from({ length: 67 }, (_, i) => ['KEY' + i, 'Label ' + i, '', i >= 65 ? 8 : 0]) }] }, 'live', true);
+  const doc = ctx.sandbox.document;
+  const chat = fakeNode('div', { contenteditable: 'true' });
+  const editor = { execCommand: (cmd, payload) => commands.push([cmd, payload.key]), selection: { focus() { doc.activeElement = chat; } } };
+  api.state.lastEditor = editor;
+  click(panel, '已装词库');
+  panel.querySelector('.lie-search').focus();
+  assert.equal(focused(panel), 0);
+  assert.equal(press(ctx, 'ArrowRight'), true);
+  assert.equal(press(ctx, 'ArrowDown'), true);
+  assert.equal(focused(panel), 6);
+  assert.equal(cells(panel)[6].revealed.block, 'nearest');
+  assert.equal(press(ctx, 'ArrowLeft'), true);
+  assert.equal(focused(panel), 5);
+  assert.equal(press(ctx, 'ArrowUp'), true);
+  assert.equal(focused(panel), 0);
+  assert.equal(press(ctx, 'Enter', { isComposing: true }), false);
+  assert.equal(press(ctx, 'Enter', { keyCode: 229 }), false);
+  assert.equal(press(ctx, 'Enter'), true);
+  assert.equal(press(ctx, 'Enter'), true);
+  assert.deepEqual(commands, [['emoji', 'KEY0'], ['emoji', 'KEY0']]);
+  assert.equal(api.state.open, true);
+  assert.equal(press(ctx, 'd', { metaKey: true }), true);
+  assert.equal(api.state.favorites[0].key, 'KEY0');
+  assert.equal(press(ctx, 'D', { metaKey: true }), true);
+  assert.equal(api.state.favorites.length, 0);
+  assert.equal(press(ctx, 'R', { metaKey: true }), true);
+  assert.equal(press(ctx, '9', { ctrlKey: true }), false);
+  assert.equal(press(ctx, '9', { metaKey: true }), true);
+  assert.deepEqual(labels(panel), ['Label 65', 'Label 66']);
+  assert.equal(press(ctx, '1', { metaKey: true }), true);
+  for (let i = 0; i < 12; i++) assert.equal(press(ctx, 'ArrowDown'), true);
+  assert.equal(focused(panel), 60);
+  assert.equal(cells(panel).length, 65);
+  assert.equal(press(ctx, 'Enter'), true);
+  assert.deepEqual(commands.at(-1), ['emoji', 'KEY60']);
+  assert.equal(press(ctx, 'i', { metaKey: true }), true);
+  assert.equal(api.state.view, 'favorites');
+  assert.equal(api.state.addingOpen, true);
+  assert.equal(ctx.sandbox.document.activeElement.tagName, 'TEXTAREA');
+  assert.equal(press(ctx, 'Enter'), false);
+  assert.equal(press(ctx, 'i', { metaKey: true }), true);
+  assert.equal(api.state.addingOpen, false);
+  assert.equal(press(ctx, 'i', { metaKey: true }), true);
+  assert.equal(api.state.addingOpen, true);
+  assert.equal(press(ctx, 'Escape'), true);
+  assert.equal(api.state.open, true);
+  assert.equal(api.state.addingOpen, false);
+  assert.equal(press(ctx, 'Escape'), true);
+  assert.equal(api.state.open, false);
+  assert.equal(press(ctx, 'Enter'), false);
+});
+
+test('pressing Enter repeatedly in Recent preserves selection after the item moves to the top', () => {
+  const ctx = startPlugin();
+  const sent = [];
+  ctx.api.state.lastEditor = { execCommand: (_cmd, payload) => sent.push(payload.key) };
+  ctx.api.insertInlineEmoji({ key: 'A' });
+  ctx.api.insertInlineEmoji({ key: 'B' });
+  click(ctx.panel, '最近');
+  ctx.panel.querySelector('.lie-search').focus();
+  assert.equal(press(ctx, 'ArrowRight'), true);
+  assert.equal(press(ctx, 'Enter'), true);
+  assert.equal(focused(ctx.panel), 0);
+  assert.equal(press(ctx, 'Enter'), true);
+  assert.deepEqual(sent, ['A', 'B', 'A', 'A']);
+});
+
+test('FAB keeps chat focus and native keys; Alt+Shift+E starts keyboard navigation inside the panel', () => {
+  const ctx = startPlugin({ navigator: { platform: 'MacIntel' } });
+  const { panel, api, sandbox, toast } = ctx;
+  submitImport(panel, 'WAVE=挥手\nSMILE=微笑', '工作');
+  click(panel, '全部');
+  const sent = [];
+  api.state.lastEditor = { execCommand: (_cmd, payload) => sent.push(payload.key) };
+  api.close();
+  const doc = sandbox.document;
+  const chat = fakeNode('div', { contenteditable: 'true' });
+  doc.activeElement = chat;
+  doc.body.children[0].children[0].click();
+  assert.equal(api.state.open, true);
+  assert.equal(doc.activeElement, chat);
+  assert.equal(panel.getAttribute('tabindex'), '-1');
+  const previousToast = toast.textContent;
+  for (const key of ['Enter', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']) assert.equal(press(ctx, key), false, key);
+  for (const key of ['i', 'd', 'r', '1', '9']) assert.equal(press(ctx, key, { metaKey: true }), false, key);
+  assert.deepEqual(sent, []);
+  assert.equal(focused(panel), 0);
+  assert.equal(api.state.addingOpen, false);
+  assert.equal(api.state.favoriteGroupId, '');
+  assert.equal(toast.textContent, previousToast);
+  assert.equal(press(ctx, 'Escape'), true);
+  assert.equal(doc.activeElement, chat);
+  assert.equal(api.state.open, false);
+  assert.equal(press(ctx, 'e', { altKey: true, shiftKey: true, code: 'KeyE' }), true);
+  assert.equal(doc.activeElement, panel.querySelector('.lie-search'));
+  assert.equal(press(ctx, 'ArrowRight'), true);
+  assert.equal(press(ctx, 'Enter'), true);
+  assert.deepEqual(sent, ['SMILE']);
+  doc.activeElement = chat;
+  assert.equal(press(ctx, 'ArrowLeft', { target: panel.querySelector('.lie-search') }), true);
+  panel.querySelector('.lie-search').focus();
+  assert.equal(press(ctx, 'i', { metaKey: true, target: doc.body }), true);
+  assert.equal(doc.activeElement.tagName, 'TEXTAREA');
+  doc.activeElement = chat;
+  assert.equal(press(ctx, 'Escape'), true);
+  assert.equal(api.state.open, false);
+  assert.equal(doc.activeElement, chat);
+});
+
+test('global keydown ignores composing and keyCode 229 before toggle, Escape and panel hotkeys', () => {
+  const ctx = startPlugin({ navigator: { platform: 'MacIntel' } });
+  const { api, panel } = ctx;
+  api.close();
+  const toggle = { altKey: true, shiftKey: true, code: 'KeyE' };
+  for (const ime of [{ isComposing: true }, { keyCode: 229 }]) {
+    assert.equal(press(ctx, 'e', { ...toggle, ...ime }), false);
+    assert.equal(api.state.open, false);
+  }
+  assert.equal(press(ctx, 'e', toggle), true);
+  const search = panel.querySelector('.lie-search');
+  for (const ime of [{ isComposing: true }, { keyCode: 229 }]) {
+    assert.equal(press(ctx, 'e', { ...toggle, ...ime }), false);
+    assert.equal(press(ctx, 'Escape', ime), false);
+    assert.equal(press(ctx, 'i', { metaKey: true, ...ime }), false);
+    assert.equal(api.state.open, true);
+    assert.equal(api.state.addingOpen, false);
+    assert.equal(ctx.sandbox.document.activeElement, search);
+  }
+  assert.equal(press(ctx, 'e', toggle), true);
+  assert.equal(api.state.open, false);
+});
+
+test('panel contextmenu toggles favorite, stops propagation and does not show the chat capsule', () => {
+  const ctx = startPlugin();
+  const { panel, api, toast } = ctx;
+  api.applyBundleData({ catalogs: [{ ...inlinePack, items: [['7000000000000000001', '思考猫', '', 0]] }] }, 'live', true);
+  api.open('catalog');
+  const pick = cells(panel)[0].children[0];
+  const capsule = ctx.sandbox.document.body.children[0].children[2];
+  pick.closest = () => { assert.fail('chat contextmenu must ignore panel nodes'); };
+  ctx.listeners.get('contextmenu')({ target: pick });
+  const rightClick = () => {
+    let prevented = 0;
+    let stopped = 0;
+    cells(panel)[0].events.contextmenu({ preventDefault() { prevented++; }, stopPropagation() { stopped++; } });
+    assert.deepEqual([prevented, stopped], [1, 1]);
+  };
+  rightClick();
+  assert.equal(api.state.favorites[0].label, '思考猫');
+  assert.match(toast.textContent, /已收藏/);
+  rightClick();
+  assert.equal(api.state.favorites.length, 0);
+  assert.match(toast.textContent, /已取消收藏/);
+  assert.equal(capsule.classList.contains('lie-show'), false);
+});
+
+test('preview fails after native and CDN, retries only failed images, and offline switch persists across reload', () => {
+  const shared = new Map();
+  const localStorage = { getItem: (k) => shared.get(k), setItem: (k, v) => shared.set(k, v) };
+  const ctx = startPlugin({ localStorage, navigator: { platform: 'Linux x86_64' } });
+  const { panel, api, toast } = ctx;
+  submitImport(panel, 'WAVE=宽幅|v3_wide\nCAT=猫|v3_cat');
+  panel.querySelector('.lie-search').focus();
+  let [wide, cat] = collect(panel, (n) => n.tagName === 'IMG');
+  const imgSource = 'native-resource://sdk/image?key=v3_wide';
+  assert.equal(wide.src, imgSource);
+  wide.onerror();
+  assert.equal(wide.src, 'https://s3-imfile.feishucdn.com/static-resource/v1/v3_wide');
+  wide.onerror();
+  assert.equal(wide.getAttribute('data-failed'), 'true');
+  const fallback = () => findNode(panel, (n) => n.className === 'lie-fallback' && n.getAttribute('data-failed') === 'true');
+  assert.equal(fallback().textContent, '宽幅');
+  assert.deepEqual(collect(panel, (n) => n.tagName === 'IMG'), [cat]);
+  assert.equal(press(ctx, 'r', { ctrlKey: true }), true);
+  assert.equal(wide.src, imgSource);
+  assert.equal(wide.getAttribute('data-failed'), 'false');
+  assert.equal(fallback(), undefined);
+  assert.ok(panel.contains(wide));
+  assert.equal(cat.src, 'native-resource://sdk/image?key=v3_cat');
+  wide.onerror();
+  assert.match(wide.src, /v3_wide\?_lie_retry=\d+-1$/);
+  wide.onerror();
+  click(panel, '···');
+  click(panel, '重试失败预览 (Ctrl+R)');
+  assert.match(toast.textContent, /重试 1 张/);
+  wide.onerror();
+  assert.match(wide.src, /v3_wide\?_lie_retry=\d+-2$/);
+  const setting = findNode(panel, (n) => n.type === 'checkbox');
+  setting.checked = false;
+  setting.events.change();
+  assert.equal(JSON.parse(shared.get(REMOTE_KEY)), false);
+  [wide, cat] = collect(panel, (n) => n.tagName === 'IMG');
+  wide.onerror();
+  assert.equal(wide.getAttribute('data-failed'), 'true');
+  assert.equal(fallback().textContent, '宽幅');
+  assert.equal(wide.src, imgSource);
+  assert.equal(press(ctx, 'r', { ctrlKey: true }), true);
+  assert.equal(wide.getAttribute('data-failed'), 'false');
+  assert.equal(wide.src, imgSource);
+  assert.ok(panel.contains(wide));
+  assert.deepEqual(plain(api.resolveImageUrls({ imageUrl: 'https://site.example/remote.png' })), { primary: '', fallback: '' });
+  assert.deepEqual(plain(api.resolveImageUrls({ imageUrl: 'https://site.example/remote.png', imageKey: 'v3_cat' })),
+    { primary: 'native-resource://sdk/image?key=v3_cat', fallback: '' });
+  const reloaded = startPlugin({ localStorage });
+  assert.equal(reloaded.api.state.remotePreview, false);
+});
+
+test('market list and preview read pinyin and IDs, preserve lazy pack fetches, and Esc returns before closing', async () => {
+  const url = 'https://market.example.com/packs/ego.json';
+  const requests = [];
+  const pack = { id: 'ego', name: '礼貌', kind: 'inline', groups: [
+    { id: 'regular', name: 'ego', items: [{ key: 'A', label: '已失去' }] },
+    { id: 'wide', name: 'ego meme', items: [{ key: 'B', label: '已失去超能力' }] },
+  ] };
+  const ctx = startPlugin({ navigator: { platform: 'Linux x86_64' }, fetch: async (input) => {
+    requests.push(input);
+    return response(input, input === url ? pack : { v: 1, id: 'main', name: 'Market', packs: [
+      { id: pack.id, name: '礼貌鸟', description: '欢迎', kind: 'inline', packUrl: url, coverUrl: 'https://cdn.example.com/cover.png' },
+    ] });
+  } });
+  const { panel, api } = ctx;
+  click(panel, '市场');
+  await flush();
+  assert.deepEqual(requests, [publicMarket]);
+  searchFor(panel, 'lm');
+  assert.ok(button(panel, '预览/发送'));
+  searchFor(panel, 'ego');
+  assert.ok(button(panel, '预览/发送'));
+  click(panel, '···');
+  const setting = findNode(panel, (n) => n.type === 'checkbox');
+  setting.checked = false;
+  setting.events.change();
+  assert.equal(collect(panel, (n) => n.tagName === 'IMG').length, 0);
+  click(panel, '···');
+  click(panel, '预览/发送');
+  await flush();
+  assert.deepEqual(requests, [publicMarket, url]);
+  searchFor(panel, 'ysq');
+  assert.deepEqual(labels(panel), ['已失去', '已失去超能力']);
+  panel.querySelector('.lie-search').focus();
+  assert.equal(press(ctx, '2', { ctrlKey: true }), true);
+  assert.deepEqual(labels(panel), ['已失去超能力']);
+  assert.equal(press(ctx, 'Escape'), true);
+  assert.equal(api.state.marketPreview, null);
+  assert.equal(api.state.open, true);
+  assert.ok(button(panel, '预览/发送'));
+  assert.equal(press(ctx, 'Escape'), true);
+  assert.equal(api.state.open, false);
+});
+
+test('keyboard traverses the four-column sticker grid and Enter copies PNG', async () => {
+  const clipboard = [];
+  const fetched = [];
+  const ctx = startPlugin({
+    navigator: { platform: 'Linux x86_64', clipboard: { write: async (items) => clipboard.push(...items) } },
+    ClipboardItem: function (items) { this.items = items; },
+    fetch: async (url) => { fetched.push(url); return { ok: true, blob: async () => ({ type: 'image/png' }) }; },
+  });
+  ctx.api.applyBundleData({ catalogs: [{ id: 'stickers', name: 'Stickers', kind: 'sticker-image',
+    cdnBase: 'https://cdn.example.com/', groups: [{ id: 'g1', name: '贴纸组' }],
+    items: Array.from({ length: 6 }, (_, i) => ['v3_sticker' + i, 'Sticker ' + i, 0]) }] }, 'live', true);
+  click(ctx.panel, '已装词库');
+  ctx.panel.querySelector('.lie-search').focus();
+  assert.equal(press(ctx, 'ArrowDown'), true);
+  assert.equal(focused(ctx.panel), 4);
+  assert.equal(press(ctx, 'Enter'), true);
+  await flush();
+  assert.deepEqual(fetched, ['https://cdn.example.com/v3_sticker4']);
+  assert.equal(clipboard.length, 1);
+  assert.equal(ctx.api.state.recent.length, 0);
+  assert.match(findNode(ctx.panel, (n) => n.className === 'lie-shortcuts').textContent, /↵ 复制.*Ctrl\+R/);
+});
+
+test('disabled automatic preview does not request a URL-only sticker, but a deliberate copy fetches its PNG', async () => {
+  const url = 'https://cdn.example.com/url-only.png?original=1';
+  const fetches = [];
+  const clipboard = [];
+  const png = { type: 'image/png' };
+  const ctx = startPlugin({
+    localStorage: { getItem: (key) => key === REMOTE_KEY ? 'false' : null },
+    fetch: async (src) => { fetches.push(src); return { ok: true, blob: async () => png }; },
+    ClipboardItem: function (items) { this.items = items; },
+    navigator: { clipboard: { write: async (items) => clipboard.push(...items) } },
+  });
+  const item = { label: '远程贴纸', imageUrl: url };
+  ctx.api.applyBundleData({ catalogs: [{ id: 'stickers', name: 'Stickers', kind: 'sticker-image', items: [item] }] }, 'live', true);
+  click(ctx.panel, '已装词库');
+  await flush();
+  assert.equal(collect(ctx.panel, (n) => n.tagName === 'IMG').length, 0);
+  assert.deepEqual(fetches, []);
+  assert.deepEqual(plain(ctx.api.resolveImageUrls(item)), { primary: '', fallback: '' });
+  findNode(ctx.panel, (n) => n.className === 'lie-sticker').click();
+  await flush();
+  assert.deepEqual(fetches, [url]);
+  assert.equal(clipboard[0].items['image/png'], png);
+});
+
+test('long group names truncate idempotently without trailing-space collision on reload', () => {
+  const ctx = startPlugin();
+  const base39 = '长'.repeat(39);
+  click(ctx.panel, '+ 新建分组');
+  const form1 = findNode(ctx.panel, (n) => n.tagName === 'FORM');
+  const input1 = findNode(form1, (n) => n.tagName === 'INPUT');
+  input1.value = base39;
+  form1.events.submit(event);
+  assert.equal(ctx.api.state.groups.length, 1);
+
+  click(ctx.panel, '+ 新建分组');
+  const form2 = findNode(ctx.panel, (n) => n.tagName === 'FORM');
+  const input2 = findNode(form2, (n) => n.tagName === 'INPUT');
+  input2.value = base39 + ' 第二组';
+  form2.events.submit(event);
+  assert.equal(ctx.api.state.groups.length, 1);
+  assert.match(ctx.toast.textContent, /已有同名分组/);
+});
+
+test('background SDK backfill preserves import textarea focus so Enter does not insert into chat', async () => {
+  let resolveSdk;
+  const inserted = [];
+  const ctx = startPlugin({
+    LarkAPI: {
+      transport: {
+        callSdkApi: () => new Promise((resolve) => { resolveSdk = resolve; }),
+      },
+    },
+  });
+  ctx.api.state.lastEditor = { execCommand: (cmd, payload) => inserted.push({ cmd, payload }) };
+  ctx.api.applyBundleData({ favorites: [{ key: '7001', label: '测试表情' }] }, 'seed-bf', false);
+  ctx.api.open('favorites');
+  await flush();
+  click(ctx.panel, '+ 导入');
+  const textarea = findNode(ctx.panel, (n) => n.tagName === 'TEXTAREA');
+  textarea.focus();
+  assert.equal(ctx.sandbox.document.activeElement, textarea);
+
+  assert.equal(typeof resolveSdk, 'function');
+  resolveSdk({ emojis: { '7001': { imageKey: 'v3_0000_bf' } } });
+  await flush();
+  const afterTextarea = findNode(ctx.panel, (n) => n.tagName === 'TEXTAREA');
+  assert.equal(ctx.sandbox.document.activeElement, afterTextarea);
+  assert.equal(press(ctx, 'Enter', {}, afterTextarea), false);
+  assert.equal(inserted.length, 0);
+});
+
+test('toggleFavorite rolls back and reports error when localStorage quota fails', () => {
+  const ctx = startPlugin({
+    localStorage: {
+      getItem: () => null,
+      setItem: () => { throw new Error('QuotaExceededError'); },
+      removeItem: () => {},
+    },
+  });
+  ctx.api.applyBundleData({ catalogs: [{
+    id: 'cats', name: 'Cats', kind: 'inline',
+    groups: [{ id: 'thinking', name: 'Thinking', count: 1 }],
+    items: [['7000000000000000001', '思考猫', 'v3_cat', 0]],
+  }] }, 'live-q', true);
+  click(ctx.panel, '已装词库');
+  const cell = findNode(ctx.panel, (n) => n.className === 'lie-cell');
+  cell.events.contextmenu(event);
+  assert.equal(ctx.api.state.favorites.length, 0);
+  assert.match(ctx.toast.textContent, /保存收藏失败/);
 });

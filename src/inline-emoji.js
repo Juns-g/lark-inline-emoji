@@ -23,11 +23,16 @@
 
     var STYLE_ID = 'lark-inline-emoji-style';
     var PORTAL_ID = 'lark-inline-emoji-portal';
+    var VERSION = '0.4.0';
     var FAV_LS_KEY = 'lark_inline_emoji_favorites_v1';
+    var GROUPS_LS_KEY = 'lark_inline_emoji_groups_v1';
+    var RECENT_LS_KEY = 'lark_inline_emoji_recent_v1';
+    var REMOTE_PREVIEW_LS_KEY = 'lark_inline_emoji_remote_preview_v1';
     var SEED_DIGEST_KEY = 'lark_inline_emoji_seed_digest_v1';
     var IMAGE_ASSET_KEY = /^(?:v[23]_|img_)|\.(?:png|jpe?g|gif|webp)$/i;
     var REACTION_FILENAME = /\.(?:png|jpe?g|gif|webp)$/i;
     var PAGE_SIZE = 60;
+    var RECENT_LIMIT = 60;
     var LIVE_POLL_MS = 8000;
     var SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/;
     var SAFE_IMAGE_KEY = /^[A-Za-z0-9_.-]{1,256}$/;
@@ -42,6 +47,7 @@
     };
     var MARKET_STORAGE_KEY = 'lark_inline_emoji_markets_v1';
     var MARKET_CACHE_NAME = 'lark-inline-emoji-cache-v1';
+    var DEFAULT_PREVIEW_BASES = { cdnBase: CDN_BASE, reactionCdnBase: REACTION_BASE };
 
     // ---------- Pure helpers (exported for unit tests) ----------
     function cleanLabel(raw) {
@@ -50,6 +56,10 @@
         s = s.slice(1, -1).trim();
       }
       return s;
+    }
+
+    function normalizeGroupName(raw) {
+      return String(raw || '').trim().slice(0, 40).trim();
     }
 
     function parseKeysInput(raw) {
@@ -91,6 +101,31 @@
       };
     }
 
+    function normalizeFavoriteGroups(groups) {
+      if (!Array.isArray(groups)) return [];
+      return groups.reduce(function (out, group) {
+        if (!group || typeof group.name !== 'string' || !Array.isArray(group.keys)) return out;
+        var name = normalizeGroupName(group.name);
+        if (name) mergeFavoriteGroup(out, name, group.keys.map(function (key) {
+          return typeof key === 'string' ? key.trim() : '';
+        }).filter(Boolean), group.id);
+        return out;
+      }, []);
+    }
+
+    function mergeFavoriteGroup(groups, name, keys, importedId) {
+      var index = groups.findIndex(function (g) { return g.name === name; });
+      if (index !== -1) {
+        var existing = groups[index];
+        groups[index] = { id: existing.id, name: name, keys: Array.from(new Set(existing.keys.concat(keys))) };
+        return existing.id;
+      }
+      var id = SAFE_ID.test(importedId || '') ? String(importedId) : legacyId(name);
+      while (groups.some(function (g) { return g.id === id; })) id = legacyId(id);
+      groups.push({ id: id, name: name, keys: Array.from(new Set(keys)) });
+      return id;
+    }
+
     function mergeFavorites(existing, incoming) {
       var byKey = Object.create(null);
       var order = [];
@@ -125,14 +160,14 @@
       return { items: out, added: added };
     }
 
-    function resolveImageUrls(item, catalog) {
+    function resolveImageUrls(item, catalog, options) {
+      var native = item.imageKey ? 'native-resource://sdk/image?key=' + encodeURIComponent(item.imageKey) : '';
+      if (!state.remotePreview && !(options && options.allowRemote)) return { primary: native, fallback: '' };
       var primary = '';
       var fallback = '';
       if (item.imageUrl) {
         primary = item.imageUrl;
-      } else if (item.imageKey) {
-        primary = 'native-resource://sdk/image?key=' + encodeURIComponent(item.imageKey);
-      }
+      } else primary = native;
       if (item.imageKey) {
         var isReactionFile = REACTION_FILENAME.test(item.imageKey);
         var base = catalog
@@ -198,20 +233,97 @@
       };
     }
 
+    // Common GB2312 characters and catalog labels, romanized with Unicode ICU Han-Latin.
+    // ICU data license: https://www.unicode.org/license.txt (see README).
+    var PINYIN = [
+      'a啊阿 ai哀哎唉埃挨捱欸爱癌皑矮碍艾蔼隘 an俺埯安岸按揞暗案氨胺谙鞍 ang昂盎肮 ao傲凹坳奥懊拗敖澳熬翱袄 ba八叭吧坝巴扒把拔捌爸疤笆罢耙芭茇菝跋霸靶 bai佰拜捭摆柏白百稗败 ban伴办半坂扮扳拌搬斑板版班瓣绊般阪颁 bang傍帮梆棒榜磅绑膀蒡蚌谤邦镑 ',
+      'bao保勹包堡宝报抱暴爆胞苞葆薄褒豹雹饱鲍 bei倍北卑呗备孛悲惫杯焙狈碑背蓓被贝辈邶钡陂 ben坌奔本畚笨苯 beng崩泵甭绷蹦迸 bi俾匕吡哔壁币庇弊彼必敝比毕毖毙痹碧笔臂荜荸萆蓖蔽薜逼避鄙闭陛鼻 bian便匾卞变弁扁编苄贬辨辩辫边遍鞭 biao彪标膘表 ',
+      'bie别憋瘪鳖 bin傧宾彬摈斌滨濒 bing丙兵冫冰并摒柄炳病禀秉邴饼 bo亳伯剥勃博卜帛拨搏播波渤玻箔脖膊舶菠钵铂驳 bu不卟哺埔埠布怖捕步簿补部 ca擦 cai彩才材猜睬菜蔡裁财踩采 can参惨惭掺残灿蚕餐 cang仓伧沧舱苍藏 cao操曹槽糙艹草 ce侧册厕测策 ',
+      'ceng层曾蹭 cha叉察岔差插搽查碴茬茶诧 chai侪拆柴豺 chan产冁搀缠蒇蝉谄谗铲阐颤馋 chang伥倡偿厂唱场尝常敞昌猖畅肠苌菖鬯 chao吵嘲巢抄朝潮炒超钞 che坼彻扯掣撤澈车 chen尘忱抻晨沉臣衬谌谶趁辰郴陈 ',
+      'cheng丞乘呈城埕惩成承撑橙澄秤称程诚逞骋 chi侈傺叱吃哧坻墀尺弛彳持斥池炽痴翅耻茌赤迟驰齿 chong充冲宠崇茺虫 chou丑仇俦愁抽畴瞅稠筹绸臭踌酬 chu亍储出刍初厨处搐楚橱滁畜矗础触躇锄除雏 chuai揣搋 chuan串传喘川椽穿船 chuang创幢床疮窗闯 ',
+      'chui吹垂捶椎炊锤陲 chun唇春椿淳纯莼蠢醇 chuo戳绰 ci伺刺呲慈次此瓷疵磁茈茨词赐辞雌 cong丛从匆囱聪苁葱 cou凑 cu促簇粗蔟醋 cuan撺汆窜篡蹿 cui催啐崔摧淬瘁粹翠脆萃 cun存寸村 cuo厝挫措搓撮磋错 da哒大打搭瘩答耷达 ',
+      'dai代傣呆呔埭带待怠戴歹殆甙袋贷逮 dan丹但儋单弹惮担掸旦氮淡耽胆萏蛋诞郸 dang党凼宕当挡档荡菪谠 dao倒刀刂到叨导岛悼捣盗祷稻蹈道 de地得德的 deng凳灯登瞪等蹬邓 di低堤嫡帝底弟抵敌氐涤滴狄笛第籴缔翟荻蒂诋谛迪递邸 ',
+      'dian佃典坫垫奠店惦掂殿淀滇点电甸碘阽靛颠 diao凋刁叼吊掉碉调钓雕 die叠垤堞揲爹碟蝶谍跌迭 ding丁仃叮定盯订钉锭顶鼎 diu丢 dong东侗冬冻动咚垌恫懂栋洞董 dou兜抖斗痘蔸豆逗都陡 du嘟堵妒度杜毒渡犊独督睹肚芏读赌镀 duan断段短端缎锻 ',
+      'dui兑堆对队 dun吨囤墩敦盾蹲遁钝顿 duo剁咄哆哚垛堕多夺惰掇朵舵跺躲 e俄厄呃噩垩娥峨恶扼苊莪萼蛾讹谔遏鄂额饿鹅 ei诶 en恩摁蒽 er二佴儿尔洱而耳贰饵 fa乏伐发垡法珐筏罚阀 fan凡反帆樊泛烦犯番矾繁翻范蕃藩蘩贩返钒饭 fang仿匚坊妨房放方纺肪芳访邡防 ',
+      'fei匪吠啡废沸肥肺芾菲诽费非飞 fen份偾分吩坟奋忿愤氛汾焚粉粪纷芬酚 feng丰俸冯凤唪奉封峰枫烽疯缝葑蜂讽逢酆锋风 fou否 fu付伏佛俘俯傅凫副匐呋呒咐复夫妇孵富幅府弗扶抚拂拊敷斧服氟浮涪父甫福符缚肤腐腑腹芙苻茯莩菔袱覆讣负赋赴辅辐郛釜阜阝附 ga呷嘎噶尬 ',
+      'gai丐垓改概溉盖该钙陔 gan坩尴干感擀敢杆柑甘秆竿肝苷赣赶 gang冈刚岗杠港纲缸肛钢 gao告搞皋睾稿篙糕羔膏藁诰郜镐高 ge个仡割各咯哥哿圪塥戈搁格歌疙胳葛铬阁隔革鬲鸽 gei给 gen亘哏根茛跟 geng哽埂庚更梗羹耕耿 ',
+      'gong供公共功宫工巩廾弓恭拱攻汞贡躬龚 gou佝勾垢够构沟狗苟诟购钩 gu估古呱咕嘏固姑孤故沽箍股菇菰蛊诂谷辜雇顾骨鼓 gua刮剐卦寡挂瓜褂诖 guai乖怪拐掴 guan倌关冠官惯掼棺灌管罐莞观贯馆 guang光咣广逛 gui傀刽刿匦圭归柜桂炔瑰癸硅规诡贵跪轨闺鬼龟 ',
+      'gun丨棍滚衮辊 guo呙国埚果裹过郭锅馘 ha哈蛤 hai亥咳嗨孩害氦海还骇骸 han函含喊寒悍憨憾捍撖撼旱汉汗涵焊罕翰菡邗邯酣韩 hang夯杭航 hao号嚎壕好毫浩耗蒿薅豪貉郝 he何劾合呵和喝壑核河涸盒禾荷菏褐诃贺赫阂鹤 hei嘿黑 hen很恨狠痕 ',
+      'heng亨哼恒横蘅衡 hong哄宏弘洪烘红荭蕻薨虹訇讧轰鸿黉 hou侯候厚后吼喉堠猴 hu乎互冱呼唬唿壶弧忽户护沪湖狐瑚糊胡葫虎蝴 hua划化华哗滑猾画花话 huai坏徊怀槐淮 huan唤奂宦幻患换擐桓欢涣焕环痪缓萑豢郇 huang凰幌恍惶慌晃煌皇磺簧荒蝗谎隍黄 ',
+      'hui会卉咴哕回徽恢悔惠慧挥晦毁汇灰烩秽绘茴荟蕙蛔讳诙诲贿辉 hun婚昏浑混荤诨魂 huo伙劐惑或攉活火祸获藿豁货霍 ji丌乩亟伎佶偈冀几击剂剞即及叽吉咭哜唧圾基墼妓姬嫉季寂寄己忌急悸技挤掎既机极棘汲济激畸疾祭积稽箕籍级纪继绩缉肌脊芨芰荠蒺蓟蕺藉计讥记诘辑迹际集饥鸡 ',
+      'jia价伽佳假加嘉夹嫁家架枷甲稼茄荚葭贾郏钾颊驾 jian件俭健僭兼减剑剪坚奸尖建拣捡搛柬检歼涧渐溅煎监硷碱笺简箭缄肩舰艰茧荐菅蒹见谏谫贱践鉴键间饯 jiang僵匠奖姜将桨江浆疆茳蒋讲酱降 jiao交佼侥僬剿叫娇挢搅教椒浇焦狡矫礁窖绞缴胶脚艽茭蕉角轿较郊酵铰饺骄 ',
+      'jie介借劫卩姐届戒截拮捷接揭杰洁界疥皆睫秸竭结节芥街解讦诫阶 jin仅今劲卺堇尽巾斤晋津浸烬禁筋紧荩襟谨近进金锦靳 jing井京儆兢净刭境径惊敬景晶痉睛竞竟粳精经茎荆菁警镜阱靓靖静颈鲸 jiong冂炯窘 jiu久九僦厩咎就揪救旧灸玖疚究纠臼舅酒韭 ',
+      'ju举俱倨具剧句咀局居巨惧拒拘据掬桔沮炬狙疽矩聚苣苴莒菊菹讵距踞锯鞠驹 juan倦卷娟捐眷绢鄄鹃 jue倔决劂厥嚼抉掘撅攫爵矍绝蕨觉诀谲 jun俊军君均峻捃浚竣菌郡钧骏 ka佧卡咔咖喀 kai凯剀垲开慨揩楷蒈 kan侃刊勘坎堪槛看砍莰 kang亢伉康慷扛抗炕糠 ',
+      'kao拷烤考靠 ke克刻可嗑坷壳客柯棵渴磕科苛课颗 ken啃垦恳肯 keng吭坑 kong倥孔恐控空 kou口叩寇扣抠芤蔻 ku刳哭堀库枯窟苦裤酷骷 kua侉垮夸挎胯跨 kuai侩哙块快筷蒯郐 kuan宽款 kuang况匡哐圹夼旷框狂眶矿筐诓诳邝 ',
+      'kui亏匮夔奎岿愧揆溃盔窥葵蒉隗馈馗魁 kun困坤捆昆 kuo廓扩括阔 la剌啦喇垃拉腊蜡辣 lai来莱赖 lan兰婪懒拦揽栏滥澜烂篮缆蓝览谰阑 lang廊朗榔浪狼琅莨蒗郎 lao佬劳唠姥捞涝潦烙牢老酪 le乐了仂叻肋 lei儡勒垒擂泪磊类累羸蕾诔镭雷 leng冷塄棱楞 ',
+      'li丽例俐俚俪傈利力励历厉厘吏呖哩坜李栗梨沥漓犁狸理璃痢砾礼离立篱粒苈荔莅莉蓠藜郦里隶鲤黎 lia俩 lian奁帘廉怜恋敛涟炼练联脸莲蔹连链镰 liang两亮凉墚晾梁粮粱良谅辆量 liao僚寥尥廖撂撩料燎疗聊蓼辽镣 lie冽列劣咧埒捩烈猎裂 ',
+      'lin临凛吝啉拎林淋琳磷蔺赁邻霖鳞 ling令伶凌另呤岭灵玲羚苓菱酃铃陵零领龄 liu六刘柳榴流溜琉留瘤硫馏 long咙垄垅拢窿笼聋茏陇隆龙 lou偻娄搂楼漏篓蒌陋髅 lu侣卢卤吕垆屡履庐录律戮捋掳撸旅氯滤潞炉率碌禄绿缕芦虏虑赂路铝陆露颅驴鲁鹿麓 luan乱卵孪峦挛滦脔 ',
+      'lun仑伦抡沦纶论轮 luo倮摞洛箩络罗荦萝落螺蠃裸逻锣骆骡 lve掠略 ma吗唛嘛妈玛码蚂马骂麻 mai买劢卖埋脉荬迈麦 man墁慢曼满漫瞒蔓蛮谩馒 mang忙氓盲芒茫莽邙 mao冒卯帽毛猫矛茂茅茆袤貌贸铆锚 me么 mei妹媒媚寐昧枚梅每没煤玫眉美莓酶镁霉 ',
+      'men们扪门闷 meng勐孟梦檬猛甍盟瞢萌蒙锰 mi冖咪密幂弥泌眯秘米糜芈蘼蜜觅谜谧迷醚靡 mian免冕勉娩棉眠绵缅面 miao喵妙庙描渺瞄秒苗藐 mie乜咩灭蔑 min悯抿敏民皿苠闽 ming冥名命明茗螟铭鸣 miu谬 mo墨寞抹摩摸摹末模沫漠磨膜茉莫蓦蘑谟陌魔默 ',
+      'mou侔哞某牟谋 mu亩仫募坶墓姆幕慕拇暮木母牡牧目睦穆苜 n嗯 na呐哪娜拿捺纳那钠 nai乃奈奶氖耐艿萘鼐 nan南男难 nang囊攮 nao呶垴孬恼挠淖脑闹 ne呢讷 nei内馁 nen嫩 neng能 ni伲你倪匿坭妮尼拟泥溺腻逆霓 nian埝年廿念拈捻撵碾蔫辗 ',
+      'niang娘酿 niao尿茑鸟 nie啮孽捏涅聂蘖镊镍陧 nin您 ning佞凝咛宁拧柠泞狞 niu扭牛纽钮 nong侬农哝弄浓脓 nu努女奴怒 nuan暖 nuo傩喏懦挪搦糯诺 nve疟虐 o哦 ou偶呕欧殴沤藕讴鸥 pa啪帕怕爬琶葩趴 pai俳哌徘拍排派湃牌蒎 ',
+      'pan判叛拚攀潘畔盘盼磐 pang乓庞旁耪胖 pao刨匏咆抛泡炮袍跑 pei佩呸培沛胚裴赔配陪 pen喷盆 peng堋彭抨捧朋棚澎烹砰硼碰篷膨蓬鹏 pi丕仳僻劈匹啤圮坯埤屁批披擗毗琵疲痞皮砒脾芘譬辟邳郫陴霹鼙 pian偏片篇谝骗 piao剽漂瓢票飘 pie丿撇瞥苤 ',
+      'pin品拼聘贫频 ping乒俜凭坪屏平瓶苹萍评 po叵坡婆泊泼破粕迫鄱颇魄 pou剖掊裒 pu仆匍圃扑普曝朴浦瀑脯莆菩葡蒲谱铺 qi七乞亓企俟其凄启器圻奇契妻岂崎弃戚旗期柒栖棋欺歧气汽沏泣淇漆畦砌祁祈脐芑芪萁萋葺蕲讫起迄骑齐 qia恰掐洽葜 ',
+      'qian乾仟佥倩凵前千堑嵌扦掮欠歉浅潜牵签芊芡茜谦谴迁遣钎钱钳铅阡黔 qiang呛墙强抢枪羌腔蔷 qiao乔侨俏劁峭巧悄撬敲桥橇瞧窍翘荞诮谯锹鞘 qie且切怯窃郄 qin亲侵勤吣寝揿擒沁琴禽秦芩芹钦 qing倾卿庆情擎晴氢氰清苘请轻青顷 qiong琼穷芎茕邛 ',
+      'qiu丘俅囚巯求泅球秋邱酋 qu劬区去取娶屈曲渠蕖蘧蛆诎趋趣躯驱龋 quan全券劝圈拳权泉犬痊荃诠醛颧 que却榷瘸确缺雀鹊 qun群裙 ran冉染然燃苒 rang嚷壤攘瓤让 rao扰绕荛饶 re惹热 ren人亻仁仞任刃壬妊忍纫荏葚认韧 reng仍扔 ri日 ',
+      'rong冗容戎溶熔绒茸荣蓉融 rou揉柔肉 ru乳儒入如孺汝茹蓐薷蠕褥辱 ruan软阮 rui瑞芮蕊蕤锐 run润闰 ruo偌弱若 sa仨卅撒洒萨 sai塞腮赛鳃 san三伞叁散 sang丧嗓搡桑 sao埽嫂扫搔骚 se啬涩瑟色 sen森 seng僧 ',
+      'sha傻刹厦唼啥杀沙煞砂纱莎 shai晒筛 shan删剡善埏山扇擅杉汕煽珊缮膳芟苫衫讪赡鄯闪陕 shang上伤商垧墒尚晌裳赏 shao劭勺哨少捎梢烧稍绍芍苕邵韶 she佘厍奢射慑摄涉社舌舍蛇设赊赦 shei谁 shen什伸呻哂娠婶审慎沈深渗甚申砷神绅肾莘诜谂身 ',
+      'sheng剩升圣声牲生甥盛省绳胜 shi世事仕似使侍势匙十史嗜噬埘士失始实室尸屎市师式弑恃拭拾施时是柿氏湿狮矢石示莳蓍虱蚀视誓识试诗谥适逝释食饰驶 shou兽受售守寿手扌授收瘦首 shu书倏叔塾墅孰属庶恕戍抒摅数暑曙术束枢树梳殊淑漱熟疏竖署舒菽蔬薯蜀赎输述黍鼠 ',
+      'shua刷耍 shuai帅摔甩衰 shuan拴栓 shuang双爽霜 shui水睡税 shun吮瞬舜顺 shuo搠朔烁硕蒴说 si丝兕厮厶司咝嗣嘶四寺巳思撕斯死私肆饲 song凇宋怂松耸菘讼诵送颂 sou叟嗽搜擞艘薮 su俗僳塑夙宿溯粟素肃苏蔌诉谡速酥 suan算蒜酸 ',
+      'sui岁碎祟穗绥荽虽谇遂隋随隧髓 sun孙损笋荪 suo唆唢所梭琐索缩蓑锁 ta他塌塔她它拓挞獭踏蹋 tai台太态抬汰泰胎苔薹邰酞 tan叹坍坛坦探摊檀毯滩潭炭痰瘫碳袒谈谭贪郯 tang倘傥唐堂塘搪棠汤淌烫糖膛趟躺 tao啕套掏桃涛淘滔绦萄讨逃陶鼗 te忒特 ',
+      'teng疼腾藤誊 ti体倜剃剔啼嚏屉惕提替梯涕荑踢蹄锑题 tian填天恬掭添甜田腆舔 tiao佻挑条眺跳迢 tie帖萜贴铁 ting亭停厅听庭廷挺汀烃艇莛葶 tong仝佟僮同彤捅桐桶痛瞳童筒统茼通酮铜 tou亠偷头投透 tu兔凸吐图土堍屠徒涂秃突荼菟途 tuan团抟湍 ',
+      'tui推腿蜕褪退颓 tun吞屯氽臀 tuo乇佗唾坨妥托拖椭脱陀驮驼鸵 wa佤哇娃挖洼瓦蛙袜 wai外歪 wan万丸剜婉完宛弯惋挽晚湾烷玩皖碗腕芄菀豌顽 wang亡妄往忘旺望枉汪王网罔 wei为伟伪位偎卫危味唯喂围圩委威尉尾巍微惟慰未桅渭潍畏纬维胃苇萎葳蔚薇诿谓违隈韦魏 ',
+      'wen刎吻文温瘟稳紊纹蚊问闻 weng嗡瓮翁蓊蕹 wo倭卧我挝握斡沃涡窝莴蜗 wu乌五仵伍侮兀务勿午吴吾呜唔圬坞屋巫悟戊捂无晤梧武毋污物舞芜芴诬误邬钨阢雾 xi习僖兮吸唏喜嘻夕奚媳希席息悉惜戏昔晰析檄汐洗溪烯熄熙牺犀矽硒稀系细膝菥葸蓰袭西郗铣锡隙隰 ',
+      'xia下侠匣吓夏峡暇狭瞎虾辖霞 xian仙先冼县咸嫌宪弦掀显涎献现纤线羡腺舷苋莶藓衔贤锨闲限险陷馅鲜 xiang乡享像厢向响巷想橡湘相祥箱翔芗葙襄详象镶项香 xiao哓哮啸嚣孝宵小效晓校消淆硝笑肖萧销霄 xie些亵偕写勰协卸屑懈挟携撷斜械楔歇泄泻燮胁薤蝎蟹谐谢邪鞋 ',
+      'xin信囟心忻新欣芯薪衅辛锌馨 xing兴刑型姓幸形性惺擤星杏猩腥荇荥行邢醒陉 xiong兄凶匈汹熊胸雄 xiu休修咻嗅朽秀绣羞袖锈 xu勖叙吁嘘墟婿序徐恤戌旭絮绪续蓄蓿虚许诩酗需须 xuan儇喧宣悬揎旋炫玄癣眩绚萱谖轩选 xue削学穴薛血谑雪靴 ',
+      'xun勋埙寻巡巽循旬殉汛熏荀荨蕈薰训讯询迅逊驯 ya丫亚伢压吖呀哑垭崖押揠涯牙芽蚜衙讶轧雅鸦鸭 yan严俨偃兖厌厣咽唁堰奄宴岩延彦掩沿淹演炎烟焉焰燕盐眼研砚艳芫菸蜒衍言讠谚谳赝郾鄢阉阎雁颜验 yang仰佯养央扬杨样殃氧洋漾疡痒秧羊阳鸯 ',
+      'yao吆咬夭妖姚尧摇爻瑶窑耀腰舀药要谣遥邀钥 ye业也冶叶噎夜掖揶曳椰液爷耶腋谒邺野靥页 yi一义乙亦亿以仪伊佚佾依倚刈劓医呓咦咿圯埸壹夷奕姨宜屹已异弈弋彝役忆意懿抑挹揖易椅毅沂溢疑疫益矣移绎翌翼肄胰臆艺苡薏蚁衣裔议译诒诣谊逸遗邑铱颐 ',
+      'yin印吟吲因垠堙姻寅尹廴引殷淫胤茚茵荫鄞银阴隐音饮 ying嘤婴嬴应影撄映樱盈硬缨英茔荧莹莺萤营萦蓥蝇赢迎郢颖鹰 yo哟 yong佣俑勇咏墉壅庸恿拥永泳涌用痈臃蛹踊雍 you优佑侑卣又友右呦尢尤幼幽忧悠攸有油游犹由莜莠莸诱邮酉釉铀 ',
+      'yu与予于伛余俞俣喻域娱宇寓屿峪御愈愉愚揄榆欲毓浴淤渔渝煜狱玉盂禹禺羽育舆芋萸蓣虞裕誉语谀谕豫迂逾遇郁隅雨预驭鱼 yuan元冤原员园圆垣垸塬怨愿掾援渊源猿缘苑袁辕远院鸳 yue岳悦曰月粤约越跃阅龠 yun云允匀孕晕耘芸蕴运郓郧酝陨韵 za匝咂咋拶杂砸 ',
+      'zai再哉在宰栽灾载 zan咱攒暂赞 zang奘脏葬赃 zao凿唣噪早枣澡灶燥皂糟藻蚤躁造遭 ze仄则啧择泽责赜 zei贼 zen怎谮 zeng增憎赠 zha乍吒咤哳喳扎揸札柞栅榨渣炸眨诈铡闸 zhai债宅寨摘斋窄 zhan占展崭战搌斩栈毡沾湛盏瞻站粘绽蘸詹谵 ',
+      'zhang丈仉仗帐张彰掌杖樟涨漳瘴章胀账鄣长障 zhao兆召啁找招昭沼照爪罩肇诏赵 zhe哲折摺浙着者著蔗蛰谪辙这遮锗 zhen侦圳振斟枕珍甄疹真砧臻蓁诊贞针镇阵震 zheng争帧征怔拯挣政整正狰症睁蒸证诤郑 ',
+      'zhi之侄值制卮只吱址埴峙帜志执指挚掷摭支旨智枝植止殖汁治滞炙痔直知秩稚窒纸织置职肢脂至致芝芷蜘质趾郅陟 zhong中仲众冢忠盅种终肿衷重钟 zhou周咒宙州帚昼洲皱粥肘舟荮诌轴骤 zhu丶主伫住侏助嘱拄朱柱株注烛煮猪珠瞩祝竹筑苎茱蛀蛛诛诸贮逐邾铸驻 zhua抓 ',
+      'zhuai拽 zhuan专啭撰砖篆赚转 zhuang壮妆庄撞桩状装 zhui坠缀赘追锥 zhun准谆 zhuo倬卓啄拙捉擢桌浊灼茁诼酌 zi仔兹咨姿子字孜淄渍滋滓籽紫自谘资龇 zong偬宗总棕粽纵综踪鬃 zou奏揍诹走邹鄹陬 zu俎卒族祖租组诅足阻 zuan攥纂钻 ',
+      'zui嘴最罪蕞醉 zun尊撙遵 zuo佐作做唑坐左座昨琢阼',
+    ].join('');
+
+    var pinyinByChar;
+
+    function matchEmojiQuery(item, query, extraNames) {
+      var q = String(query || '').trim().toLowerCase();
+      if (!q) return true;
+      var fields = [item.label, item.name, item.key, item.id, item.imageKey, item.groupName].concat(extraNames || []);
+      var needle = q.normalize('NFD').replace(/u\u0308/g, 'v').replace(/[\u0300-\u036f\s'’-]+/g, '');
+      for (var i = 0; i < fields.length; i++) {
+        if (!fields[i]) continue;
+        var text = String(fields[i]).toLowerCase();
+        if (text.includes(q)) return true;
+        if (!/^[a-z0-9]+$/.test(needle) || !/[\u3400-\u9fff]|[\u{20000}-\u{323af}]/u.test(text)) continue;
+        if (!pinyinByChar) {
+          pinyinByChar = Object.create(null);
+          PINYIN.split(' ').forEach(function (entry) {
+            var syllable = /^[a-z]+/.exec(entry)[0];
+            for (var c of entry.slice(syllable.length)) pinyinByChar[c] = syllable;
+          });
+        }
+        var full = '';
+        var initials = '';
+        for (var char of text) {
+          var syllable = pinyinByChar[char];
+          if (syllable) { full += syllable; initials += syllable[0]; }
+          else if (/[a-z0-9]/.test(char)) { full += char; initials += char; }
+          else if (!/[\s\-_'’]/.test(char)) { full += ' '; initials += ' '; }
+        }
+        if (full.includes(needle) || initials.includes(needle)) return true;
+      }
+      return false;
+    }
+
     function filterCatalogItems(catalog, groupId, query) {
       if (!catalog || !Array.isArray(catalog.items)) return [];
-      var q = String(query || '').trim().toLowerCase();
-      var out = [];
-      for (var i = 0; i < catalog.items.length; i++) {
-        var it = catalog.items[i];
-        if (groupId && it.groupId !== groupId) continue;
-        if (q) {
-          var hay = ((it.label || '') + ' ' + (it.key || '') + ' ' + (it.groupName || '')).toLowerCase();
-          if (hay.indexOf(q) === -1) continue;
-        }
-        out.push(it);
-      }
-      return out;
+      return catalog.items.filter(function (item) {
+        return (!groupId || item.groupId === groupId) && matchEmojiQuery(item, query);
+      });
     }
 
     function resolvePackUrl(value, base) {
@@ -231,6 +343,13 @@
 
     function normalizeRemoteCatalog(raw, sourceUrl) {
       if (!raw || typeof raw !== 'object') return null;
+      var directory = Array.isArray(raw) && raw.length && raw.every(function (group) {
+        return group && typeof group.name === 'string' && Array.isArray(group.items);
+      });
+      if (directory) {
+        raw = { id: legacyId(sourceUrl || JSON.stringify(raw)), name: 'Naiwa 表情目录', kind: 'inline', groups: raw,
+          cdnBase: CDN_BASE, reactionCdnBase: REACTION_BASE };
+      }
       var legacy = Array.isArray(raw.emojiData);
       var id = String(raw.id || (legacy && legacyId(sourceUrl || JSON.stringify(raw))) || '');
       var name = cleanLabel(raw.name) || (legacy ? '贴纸词库' : '');
@@ -255,10 +374,11 @@
         var imageUrl = resolvePackUrl(row.imageUrl, sourceUrl);
         if (inline && (!INLINE_KEY.test(key) || IMAGE_ASSET_KEY.test(key))) return;
         var identity = inline ? key : imageKey || imageUrl;
-        if (!identity || seen.has(identity)) return;
-        seen.add(identity);
         var gid = String((group && group.id) || row.groupId || 'g-' + (index + 1));
-        var gname = cleanLabel((group && group.name) || row.groupName) || '分组 ' + (index + 1);
+        var uniqueKey = directory ? gid + ':' + identity : identity;
+        if (!identity || seen.has(uniqueKey)) return;
+        seen.add(uniqueKey);
+        var gname = (directory ? normalizeGroupName(group.name) : cleanLabel((group && group.name) || row.groupName)) || '分组 ' + (index + 1);
         if (!byGroup.has(gid)) {
           var meta = { id: gid, name: gname, count: 0 };
           byGroup.set(gid, meta);
@@ -266,14 +386,16 @@
         }
         var outputGroup = byGroup.get(gid);
         outputGroup.count++;
-        var item = { label: cleanLabel(tuple ? row[1] : row.label || row.text) || identity, imageKey: imageKey,
+        var item = { label: cleanLabel(tuple ? row[1] : row.label || row.text || (directory && row.name)) || identity, imageKey: imageKey,
           groupId: gid, groupName: outputGroup.name };
         if (key) item.key = key;
         if (imageUrl) item.imageUrl = imageUrl;
         items.push(item);
       }
       groups.forEach(function (group, i) {
-        if (group && Array.isArray(group.items)) group.items.forEach(function (row) { add(row, group, i); });
+        if (!group || !Array.isArray(group.items)) return;
+        if (directory) group = { id: 'g-' + (i + 1), name: group.name, items: group.items };
+        group.items.forEach(function (row) { add(row, group, i); });
       });
       if (Array.isArray(raw.items)) raw.items.forEach(function (row) {
         var i = Array.isArray(row) ? Number(row[kind === 'inline' ? 3 : 2]) || 0 : 0;
@@ -427,6 +549,19 @@
         result.catalog = normalizeRemoteCatalog(data);
         var rows = result.catalog ? result.catalog.items : (Array.isArray(data) ? data : data && data.items);
         if (Array.isArray(rows)) rows.forEach(function (it) { if (it && typeof it === 'object') add(it); });
+        if (Array.isArray(data) && result.catalog) {
+          var keysByGroup = new Map();
+          result.catalog.items.forEach(function (item) {
+            if (!keysByGroup.has(item.groupId)) keysByGroup.set(item.groupId, []);
+            keysByGroup.get(item.groupId).push(item.key);
+          });
+          result.groups = result.catalog.groups.map(function (g) {
+            return { id: g.id, name: g.name, keys: keysByGroup.get(g.id) };
+          });
+        } else if (!result.catalog && data && Array.isArray(data.groups) &&
+          data.groups.every(function (group) { return group && Array.isArray(group.keys); })) {
+          result.groups = normalizeFavoriteGroups(data.groups);
+        }
       } else if (!isHtml) {
         var headers = {};
         var markdown = /^\s*\|?\s*:?-{3,}:?\s*\|\s*:?-{3,}:?[\s|:\-]*$/m.test(raw);
@@ -487,6 +622,14 @@
     // ---------- State ----------
     var state = {
       favorites: [],
+      groups: [],
+      recent: [],
+      remotePreview: true,
+      settingsOpen: false,
+      favoriteGroupId: '',
+      allCatalogs: false,
+      importGroupName: '',
+      groupEdit: null,
       catalogs: [],
       localCatalogs: [],
       installedCatalogs: [],
@@ -543,7 +686,7 @@
     }
 
     function writeStorage(key, value) {
-      try { window.localStorage.setItem(key, JSON.stringify(value)); } catch (e) {}
+      try { window.localStorage.setItem(key, JSON.stringify(value)); return true; } catch (e) { return false; }
     }
 
     function marketDatabase() {
@@ -812,7 +955,10 @@
         if (changed) {
           saveFavoritesToStorage();
           syncDebugHandle();
-          if (state.open && state.view === 'favorites') renderPanel();
+          if (state.open && state.view === 'favorites') {
+            if (panelComposing) pendingRender = true;
+            else renderPanel();
+          }
         }
       }).catch(function () {
         // Transient SDK error: keep keys eligible for retry on next panel open
@@ -894,16 +1040,90 @@
       }
     }
 
-    function saveFavoritesToStorage() {
-      try {
-        window.localStorage.setItem(FAV_LS_KEY, JSON.stringify(state.favorites));
-      } catch (e) {}
+    function saveFavoritesToStorage(favorites) {
+      return writeStorage(FAV_LS_KEY, favorites || state.favorites);
     }
 
     function favoriteKeySet() {
       var set = Object.create(null);
       for (var i = 0; i < state.favorites.length; i++) set[state.favorites[i].key] = true;
       return set;
+    }
+
+    function saveGroupsToStorage(groups) {
+      return writeStorage(GROUPS_LS_KEY, groups);
+    }
+
+    function commitGroups(groups, favorites) {
+      var previous;
+      var saved = false;
+      try {
+        if (favorites) previous = window.localStorage.getItem(GROUPS_LS_KEY);
+        saved = saveGroupsToStorage(groups);
+      } catch (e) {}
+      if (saved && favorites && !saveFavoritesToStorage(favorites)) {
+        saved = false;
+        try {
+          // Undo the first write if the companion favorites write fails.
+          if (previous == null) window.localStorage.removeItem(GROUPS_LS_KEY);
+          else window.localStorage.setItem(GROUPS_LS_KEY, previous);
+        } catch (e) {}
+      }
+      if (!saved) {
+        showToast('保存分组失败，请检查本地存储空间');
+        return false;
+      }
+      state.groups = groups;
+      if (favorites) state.favorites = favorites;
+      return true;
+    }
+
+    function removeFavorite(key) {
+      var favorites = state.favorites.filter(function (it) { return it.key !== key; });
+      if (state.groups.some(function (group) { return group.keys.includes(key); })) {
+        var groups = state.groups.map(function (group) {
+          return { id: group.id, name: group.name, keys: group.keys.filter(function (k) { return k !== key; }) };
+        });
+        return commitGroups(groups, favorites);
+      }
+      if (!saveFavoritesToStorage(favorites)) {
+        showToast('保存收藏失败，请检查本地存储空间');
+        return false;
+      }
+      state.favorites = favorites;
+      return true;
+    }
+
+    function toggleFavorite(item) {
+      var starred = state.favorites.some(function (it) { return it.key === item.key; });
+      if (starred) {
+        if (!removeFavorite(item.key)) return;
+      } else {
+        var nextFavorites = mergeFavorites(state.favorites, [item]).items;
+        if (!saveFavoritesToStorage(nextFavorites)) {
+          showToast('保存收藏失败，请检查本地存储空间');
+          return;
+        }
+        state.favorites = nextFavorites;
+        backfillFavoritesMetadata([item.key]);
+      }
+      showToast((starred ? '已取消收藏「' : '已收藏「') + item.label + '」');
+      renderPanel();
+    }
+
+    function normalizeRecent(item) {
+      var recent = normalizeFavorite(item);
+      if (recent) recent.groupName = cleanLabel(item.groupName);
+      return recent;
+    }
+
+    function recordRecent(item) {
+      var recent = normalizeRecent(item);
+      if (!recent) return true;
+      state.recent = [recent].concat(state.recent.filter(function (it) { return it.key !== recent.key; })).slice(0, RECENT_LIMIT);
+      writeStorage(RECENT_LS_KEY, state.recent);
+      if (state.open && state.view === 'recent') renderPanel();
+      return true;
     }
 
     // ---------- Styles ----------
@@ -964,12 +1184,13 @@
       '}',
       '#' + PORTAL_ID + ' .lie-panel.lie-open{display:flex;}',
       '#' + PORTAL_ID + ' .lie-topbar{',
-      '  display:flex;align-items:center;justify-content:space-between;gap:6px;',
-      '  padding:8px 12px 6px;border-bottom:1px solid var(--lie-divider);flex:0 0 auto;',
+      '  display:flex;align-items:center;justify-content:space-between;gap:2px;',
+      '  padding:8px 6px 6px;border-bottom:1px solid var(--lie-divider);flex:0 0 auto;',
       '}',
-      '#' + PORTAL_ID + ' .lie-tabs{display:flex;align-items:center;gap:4px;min-width:0;}',
+      '#' + PORTAL_ID + ' .lie-tabs{display:flex;align-items:center;gap:2px;min-width:0;overflow-x:auto;scrollbar-width:none;}',
+      '#' + PORTAL_ID + ' .lie-tabs::-webkit-scrollbar,#' + PORTAL_ID + ' .lie-shortcuts::-webkit-scrollbar{display:none;}',
       '#' + PORTAL_ID + ' .lie-tab{',
-      '  display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 8px;border:0;',
+      '  display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 5px;border:0;flex:none;',
       '  border-radius:6px;background:transparent;color:var(--lie-muted);font-size:12px;',
       '  cursor:pointer;white-space:nowrap;',
       '}',
@@ -983,6 +1204,9 @@
       '}',
       '#' + PORTAL_ID + ' .lie-btn:hover{background:var(--lie-hover);color:var(--lie-text);}',
       '#' + PORTAL_ID + ' .lie-btn[data-done="true"]{color:var(--lie-primary);font-weight:500;}',
+      '#' + PORTAL_ID + ' .lie-settings{display:flex;align-items:center;justify-content:space-between;gap:4px;padding:4px 12px;font-size:11px;background:var(--lie-surface);}',
+      '#' + PORTAL_ID + ' .lie-settings[hidden]{display:none;}',
+      '#' + PORTAL_ID + ' .lie-shortcuts{padding:5px 8px;border-top:1px solid var(--lie-divider);font-size:10px;color:var(--lie-muted);white-space:nowrap;overflow-x:auto;scrollbar-width:none;flex:none;}',
       '#' + PORTAL_ID + ' .lie-search-wrap{padding:6px 12px 4px;flex:0 0 auto;}',
       '#' + PORTAL_ID + ' .lie-search{',
       '  width:100%;height:30px;padding:0 10px;border-radius:6px;border:1px solid var(--lie-border);',
@@ -999,6 +1223,9 @@
       '}',
       '#' + PORTAL_ID + ' .lie-add-input:focus{border-color:var(--lie-primary);}',
       '#' + PORTAL_ID + ' textarea.lie-add-input{min-height:98px;line-height:1.5;resize:vertical;padding:7px 9px;}',
+      '#' + PORTAL_ID + ' .lie-import-form{flex-direction:column;align-items:stretch;}',
+      '#' + PORTAL_ID + ' .lie-import-form .lie-add-input{flex:none;}',
+      '#' + PORTAL_ID + ' .lie-import-form .lie-actions{justify-content:flex-end;}',
       '#' + PORTAL_ID + ' .lie-hint.lie-import-hint{padding:2px 12px 6px;white-space:normal;color:var(--lie-green);}',
       '#' + PORTAL_ID + ' .lie-hint.lie-error{color:var(--lie-danger);white-space:normal;padding:4px 4px 6px;}',
       '#' + PORTAL_ID + ' .lie-add-submit{',
@@ -1027,11 +1254,12 @@
       '#' + PORTAL_ID + ' .lie-groups[data-fade="left"]{-webkit-mask-image:linear-gradient(to right,transparent 0,#000 22px,#000 100%);mask-image:linear-gradient(to right,transparent 0,#000 22px,#000 100%);}',
       '#' + PORTAL_ID + ' .lie-groups[data-fade="both"]{-webkit-mask-image:linear-gradient(to right,transparent 0,#000 20px,#000 calc(100% - 20px),transparent 100%);mask-image:linear-gradient(to right,transparent 0,#000 20px,#000 calc(100% - 20px),transparent 100%);}',
       '#' + PORTAL_ID + ' .lie-group{',
-      '  height:22px;line-height:22px;padding:0 8px;border:0;border-radius:999px;background:transparent;',
+      '  height:22px;line-height:22px;padding:0 8px;border:0;border-radius:999px;background:transparent;max-width:75%;overflow:hidden;text-overflow:ellipsis;',
       '  color:var(--lie-muted);font-size:11px;cursor:pointer;white-space:nowrap;flex:0 0 auto;',
       '}',
       '#' + PORTAL_ID + ' .lie-group:hover{background:var(--lie-hover);color:var(--lie-text);}',
       '#' + PORTAL_ID + ' .lie-group[data-active="true"]{background:var(--lie-selected);color:var(--lie-primary);font-weight:500;}',
+      '#' + PORTAL_ID + ' .lie-group img{width:15px;height:15px;object-fit:contain;vertical-align:middle;margin-right:4px;}',
       '#' + PORTAL_ID + ' .lie-meta{',
       '  display:flex;align-items:center;justify-content:space-between;gap:8px;',
       '  padding:4px 12px 2px;flex:0 0 auto;',
@@ -1046,6 +1274,8 @@
       '#' + PORTAL_ID + ' .lie-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;align-content:start;}',
       '#' + PORTAL_ID + ' .lie-grid--stickers{grid-template-columns:repeat(4,minmax(0,1fr));}',
       '#' + PORTAL_ID + ' .lie-cell{position:relative;display:flex;min-width:0;}',
+      '#' + PORTAL_ID + ' .lie-cell[data-focused="true"]{border-radius:8px;outline:2px solid var(--lie-primary);outline-offset:-2px;background:var(--lie-selected);}',
+      '#' + PORTAL_ID + ' .lie-membership{position:absolute;bottom:0;left:0;width:100%;height:20px;border:1px solid var(--lie-border);background:var(--lie-bg);color:var(--lie-text);font-size:10px;}',
       '#' + PORTAL_ID + ' .lie-pick{',
       '  width:100%;height:68px;padding:8px 5px 4px;border:0;border-radius:8px;background:transparent;',
       '  color:var(--lie-text);cursor:pointer;display:flex;flex-direction:column;align-items:center;',
@@ -1055,7 +1285,8 @@
       '#' + PORTAL_ID + ' .lie-pick:hover .lie-media img{transform:scale(1.08);}',
       '#' + PORTAL_ID + ' .lie-pick:active{transform:scale(.95);}',
       '#' + PORTAL_ID + ' .lie-media{width:100%;height:34px;padding:0 2px;display:flex;align-items:center;justify-content:center;}',
-      '#' + PORTAL_ID + ' .lie-media img{height:34px;width:auto;max-width:100%;object-fit:contain;transition:transform .18s;pointer-events:none;}',
+      '#' + PORTAL_ID + ' .lie-media img{max-height:34px;height:auto;width:auto;max-width:100%;object-fit:contain;transition:transform .18s;pointer-events:none;}',
+      '#' + PORTAL_ID + ' .lie-fallback[data-failed="true"]{outline:1px dashed var(--lie-muted);outline-offset:-1px;}',
       '#' + PORTAL_ID + ' .lie-fallback{font-size:12px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
       '#' + PORTAL_ID + ' .lie-label{font-size:11px;line-height:14px;color:var(--lie-muted);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
       '#' + PORTAL_ID + ' .lie-remove{',
@@ -1233,8 +1464,7 @@
       // 1. Official panel stateNode.addEmoji(text, key, larkEmojiKey) — inserts natively without closing panel!
       if (state.lastPanelHooks && typeof state.lastPanelHooks.addEmoji === 'function') {
         try {
-          state.lastPanelHooks.addEmoji(bracketText, item.key, item.key);
-          return true;
+          if (state.lastPanelHooks.addEmoji(bracketText, item.key, item.key) !== false) return recordRecent(item);
         } catch (e) {}
       }
 
@@ -1242,19 +1472,19 @@
       var editor = findVisibleEditor();
       if (editor) {
         try {
-          editor.execCommand('emoji', { text: bracketText, key: item.key, larkEmojiKey: item.key });
-          if (editor.selection && typeof editor.selection.focus === 'function') {
-            editor.selection.focus(false, true);
+          if (editor.execCommand('emoji', { text: bracketText, key: item.key, larkEmojiKey: item.key }) !== false) {
+            try {
+              if (editor.selection && typeof editor.selection.focus === 'function') editor.selection.focus(false, true);
+            } catch (e) {}
+            return recordRecent(item);
           }
-          return true;
         } catch (e) {}
       }
 
       // 3. Fallback: onEmojiClick
       if (state.lastPanelHooks && typeof state.lastPanelHooks.onEmojiClick === 'function') {
         try {
-          state.lastPanelHooks.onEmojiClick({ stopPropagation: function () {} }, bracketText, item.key, item.key);
-          return true;
+          if (state.lastPanelHooks.onEmojiClick({ stopPropagation: function () {} }, bracketText, item.key, item.key) !== false) return recordRecent(item);
         } catch (e) {}
       }
 
@@ -1263,8 +1493,9 @@
     }
 
     function copyStickerImage(item, catalog, imgEl) {
-      var urls = resolveImageUrls(item, catalog);
-      var src = (imgEl && (!catalog._marketMedia || imgEl.naturalWidth) && imgEl.currentSrc) || urls.fallback || urls.primary;
+      var urls = resolveImageUrls(item, catalog, { allowRemote: true });
+      var src = (imgEl && imgEl.getAttribute('data-failed') !== 'true' &&
+        (!catalog._marketMedia || imgEl.naturalWidth) && imgEl.currentSrc) || urls.fallback || urls.primary;
       if (!src) {
         showToast('无法获取贴纸图片地址');
         return;
@@ -1355,6 +1586,18 @@
     var quickSaveEl = null;
     var quickSaveTimer = null;
     var quickSaveTarget = null;
+    var groupButtons = [];
+    var gridEntries = [];
+    var gridScroll;
+    var gridTotal = 0;
+    var focusedIndex = -1;
+    var focusScope = '';
+    var previewRetries = [];
+    var focusTargets = Object.create(null);
+    var panelComposing = false;
+    var pendingRender = false;
+    var isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || '');
+    var shortcutMod = isMac ? '⌘' : 'Ctrl+';
 
     function showToast(msg) {
       if (!toastEl) return;
@@ -1396,16 +1639,27 @@
 
       panelEl = document.createElement('div');
       panelEl.className = 'lie-panel';
+      panelEl.setAttribute('tabindex', '-1');
       panelEl.addEventListener('mousedown', function (e) {
         // Keep chat editor focused unless clicking an input inside our panel
         var tag = e.target && e.target.tagName;
-        if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+        if (!/^(INPUT|TEXTAREA|SELECT|OPTION)$/.test(tag) && !(e.target && e.target.closest && e.target.closest('label'))) {
           e.preventDefault();
         }
         e.stopPropagation();
       });
       panelEl.addEventListener('click', function (e) {
         e.stopPropagation();
+      });
+      panelEl.addEventListener('compositionstart', function () {
+        panelComposing = true;
+      });
+      panelEl.addEventListener('compositionend', function () {
+        panelComposing = false;
+        if (pendingRender && state.open) {
+          pendingRender = false;
+          renderPanel();
+        }
       });
 
       toastEl = document.createElement('div');
@@ -1424,8 +1678,12 @@
         if (quickSaveTarget) {
           var savedKey = quickSaveTarget.key;
           var res = mergeFavorites(state.favorites, [quickSaveTarget]);
+          if (!saveFavoritesToStorage(res.items)) {
+            showToast('保存收藏失败，请检查本地存储空间');
+            hideQuickSave();
+            return;
+          }
           state.favorites = res.items;
-          saveFavoritesToStorage();
           backfillFavoritesMetadata([savedKey]);
           showToast(res.added ? '已收藏「' + quickSaveTarget.label + '」' : '该表情已在收藏中');
           if (state.open) renderPanel();
@@ -1498,7 +1756,7 @@
         left = Math.round(nativeRect.left);
         top = Math.round(nativeRect.top);
       } else {
-        w = Math.min(maxW, 420);
+        w = Math.min(maxW, 460);
         h = Math.min(maxH, 420);
         left = Math.round((vw - w) / 2);
         top = Math.round(vh - h - 110);
@@ -1553,10 +1811,15 @@
         state.lastPanel = nativePanel;
         state.lastPanelHooks = findPanelHooks(nativePanel);
       }
-      if (preferredView === 'favorites' || preferredView === 'catalog' || preferredView === 'market') {
+      if (['favorites', 'recent', 'catalog', 'market'].includes(preferredView)) {
+        if (state.view !== preferredView) {
+          state.activeGroupId = '';
+          state.marketPreview = null;
+          state.shownLimit = PAGE_SIZE;
+        }
         state.view = preferredView;
         state.userSelectedTab = true;
-      } else if (!TEST_MODE && !state.userSelectedTab && state.favorites.length === 0 && state.catalogs.length === 0) {
+      } else if (!TEST_MODE && !state.userSelectedTab && !state.favorites.length && !state.catalogs.length) {
         state.view = 'market';
       }
       syncTheme();
@@ -1573,6 +1836,9 @@
       state.open = false;
       state.editing = false;
       state.addingOpen = false;
+      state.settingsOpen = false;
+      state.groupEdit = null;
+      focusScope = '';
       if (panelEl) panelEl.classList.remove('lie-open');
       var nativePanel = findNativeEmojiPanel();
       positionFab(nativePanel);
@@ -1595,33 +1861,71 @@
     }
 
     function createImgNode(item, catalog, fallbackText) {
-      function makeFallback() {
+      function makeFallback(text) {
         var fb = document.createElement('span');
         fb.className = 'lie-fallback';
-        fb.textContent = fallbackText;
+        fb.textContent = text;
         return fb;
       }
       var urls = resolveImageUrls(item, catalog);
-      if (!urls.primary) return makeFallback();
+      if (state.remotePreview && !urls.fallback && IMAGE_ASSET_KEY.test(item.imageKey || '')) {
+        var cdn = resolveImageUrls(item, DEFAULT_PREVIEW_BASES).fallback;
+        if (cdn !== urls.primary) urls.fallback = cdn;
+      }
+      if (!urls.primary) return makeFallback(fallbackText);
       var img = document.createElement('img');
       img.alt = fallbackText;
       img.loading = 'lazy';
       img.decoding = 'async';
       if (catalog && catalog._marketMedia) img.referrerPolicy = 'no-referrer';
-      img.src = urls.primary;
-      var triedFallback = !urls.fallback || urls.fallback === urls.primary;
-      img.onerror = function () {
-        if (!triedFallback) {
-          triedFallback = true;
-          img.src = urls.fallback;
-          return;
-        }
-        img.onerror = null;
-        if (img.parentNode && typeof img.parentNode.replaceChild === 'function') {
-          img.parentNode.replaceChild(makeFallback(), img);
-        }
-      };
+      var attempt = 0;
+      var failedText;
+      function retryUrl(src) {
+        if (!attempt || !/^https?:\/\//i.test(src)) return src;
+        try {
+          var url = new URL(src);
+          if (!url.search) url.searchParams.set('_lie_retry', Date.now() + '-' + attempt);
+          return url.href;
+        } catch (e) { return src; }
+      }
+      function load() {
+        var fallback = urls.fallback;
+        img.setAttribute('data-failed', 'false');
+        img.onerror = function () {
+          if (fallback && state.remotePreview) {
+            var next = retryUrl(fallback);
+            fallback = '';
+            img.src = next;
+            return;
+          }
+          img.onerror = null;
+          img.setAttribute('data-failed', 'true');
+          if (img.parentNode) {
+            failedText = makeFallback(fallbackText || '✦');
+            if (img.className) failedText.className += ' ' + img.className;
+            failedText.setAttribute('data-failed', 'true');
+            img.parentNode.replaceChild(failedText, img);
+          }
+        };
+        if (attempt) img.removeAttribute('src');
+        img.src = retryUrl(urls.primary);
+      }
+      previewRetries.push(function () {
+        if (!failedText || !failedText.parentNode) return false;
+        var placeholder = failedText;
+        attempt++;
+        load();
+        failedText = null;
+        placeholder.parentNode.replaceChild(img, placeholder);
+        return true;
+      });
+      load();
       return img;
+    }
+
+    function retryPreviews() {
+      var count = previewRetries.filter(function (retry) { return retry(); }).length;
+      showToast(count ? '正在重试 ' + count + ' 张预览图' : '没有加载失败的预览图');
     }
 
     function panelButton(label, className, onClick) {
@@ -1633,12 +1937,70 @@
       return button;
     }
 
+    function updateGridFocus(index, reveal) {
+      if (gridEntries[focusedIndex]) gridEntries[focusedIndex].cell.setAttribute('data-focused', 'false');
+      focusedIndex = index;
+      var entry = gridEntries[index];
+      if (!entry) return;
+      entry.cell.setAttribute('data-focused', 'true');
+      if (reveal && entry.cell.scrollIntoView) entry.cell.scrollIntoView({ block: 'nearest' });
+    }
+
+    function toggleImport() {
+      state.addingOpen = state.view !== 'favorites' || !state.addingOpen;
+      state.view = 'favorites';
+      state.userSelectedTab = true;
+      state.editing = false;
+      state.groupEdit = null;
+      state.marketPreview = null;
+      state.activeGroupId = '';
+      renderPanel();
+      var field = panelEl.querySelector(state.addingOpen ? 'textarea' : '.lie-search');
+      if (field) field.focus();
+    }
+
+    function renderSettings() {
+      var settings = appendMarketText(panelEl, 'lie-settings', '');
+      settings.hidden = !state.settingsOpen;
+      var label = document.createElement('label');
+      var checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = state.remotePreview;
+      checkbox.addEventListener('change', function () {
+        state.remotePreview = checkbox.checked;
+        writeStorage(REMOTE_PREVIEW_LS_KEY, state.remotePreview);
+        renderPanel();
+        var next = panelEl.querySelector('.lie-settings input');
+        if (next) next.focus();
+      });
+      label.appendChild(checkbox);
+      appendMarketText(label, '', '缺图时从飞书 CDN 联网补图', 'span');
+      settings.appendChild(label);
+      settings.appendChild(panelButton('重试失败预览 (' + shortcutMod + 'R)', 'lie-btn', retryPreviews));
+      return settings;
+    }
+
     function renderPanel() {
       if (!panelEl || !state.open) return;
-      var prevSearchFocus = document.activeElement && document.activeElement.classList.contains('lie-search');
-      var prevSearchPos = prevSearchFocus ? document.activeElement.selectionStart : null;
+      var activeElement = document.activeElement;
+      var prevPanelFocus = panelEl.contains(activeElement);
+      var prevFocusId = prevPanelFocus && activeElement && typeof activeElement.getAttribute === 'function'
+        ? (activeElement.getAttribute('data-focus-id') || '') : '';
+      var prevSearchFocus = prevPanelFocus && activeElement.classList.contains('lie-search');
+      var prevSelStart = prevPanelFocus && activeElement && typeof activeElement.selectionStart === 'number'
+        ? activeElement.selectionStart : null;
+      var prevSelEnd = prevPanelFocus && activeElement && typeof activeElement.selectionEnd === 'number'
+        ? activeElement.selectionEnd : prevSelStart;
+      var scrollTop = gridScroll ? gridScroll.scrollTop : 0;
+      var previousScope = focusScope;
+      var previousSelection = gridEntries[focusedIndex];
 
       panelEl.innerHTML = '';
+      groupButtons = [];
+      gridEntries = [];
+      gridScroll = null;
+      previewRetries = [];
+      focusTargets = Object.create(null);
 
       // 1. Topbar
       var topbar = document.createElement('div');
@@ -1647,11 +2009,13 @@
       var tabs = document.createElement('div');
       tabs.className = 'lie-tabs';
 
-      [['favorites', '★ 收藏 (' + state.favorites.length + ')'], ['catalog', '已装词库'], ['market', '市场']].forEach(function (tab) {
+      [['favorites', '★ 收藏 (' + state.favorites.length + ')'], ['recent', '最近'], ['catalog', '已装词库'], ['market', '市场']].forEach(function (tab) {
         var button = panelButton(tab[1], 'lie-tab', function () {
           if (state.view !== tab[0]) {
             state.editing = false;
             state.addingOpen = false;
+            state.groupEdit = null;
+            state.marketForm = false;
             state.marketPreview = null;
             state.activeGroupId = '';
           }
@@ -1675,13 +2039,10 @@
           addBtn.type = 'button';
           addBtn.className = 'lie-btn';
           addBtn.textContent = '+ 导入';
-          addBtn.addEventListener('click', function () {
-            state.addingOpen = !state.addingOpen;
-            renderPanel();
-          });
+          addBtn.addEventListener('click', toggleImport);
           actions.appendChild(addBtn);
         }
-        if (state.favorites.length > 0) {
+        if (state.favorites.length || state.groups.length || state.editing) {
           var manageBtn = document.createElement('button');
           manageBtn.type = 'button';
           manageBtn.className = 'lie-btn';
@@ -1694,13 +2055,13 @@
           });
           actions.appendChild(manageBtn);
         }
-        if (state.editing && state.favorites.length > 0) {
+        if (state.editing && (state.favorites.length || state.groups.length)) {
           var expBtn = document.createElement('button');
           expBtn.type = 'button';
           expBtn.className = 'lie-btn';
           expBtn.textContent = '导出';
           expBtn.addEventListener('click', function () {
-            var json = JSON.stringify({ items: state.favorites }, null, 2);
+            var json = JSON.stringify({ items: state.favorites, groups: state.groups }, null, 2);
             if (navigator.clipboard && navigator.clipboard.writeText) {
               navigator.clipboard.writeText(json).then(function () {
                 showToast('已复制收藏 JSON 到剪贴板');
@@ -1709,7 +2070,23 @@
           });
           actions.appendChild(expBtn);
         }
+      } else if (state.view === 'recent' && state.recent.length) {
+        actions.appendChild(panelButton('清空最近', 'lie-btn', function () {
+          state.recent = [];
+          writeStorage(RECENT_LS_KEY, state.recent);
+          renderPanel();
+          showToast('已清空最近使用');
+        }));
       }
+
+      var settings = panelButton('···', 'lie-btn', function () {
+        state.settingsOpen = !state.settingsOpen;
+        settingsMenu.hidden = !state.settingsOpen;
+        settings.setAttribute('aria-expanded', String(state.settingsOpen));
+      });
+      settings.setAttribute('aria-label', '预览设置');
+      settings.setAttribute('aria-expanded', String(state.settingsOpen));
+      actions.appendChild(settings);
 
       var closeBtn = document.createElement('button');
       closeBtn.type = 'button';
@@ -1720,6 +2097,7 @@
       actions.appendChild(closeBtn);
       topbar.appendChild(actions);
       panelEl.appendChild(topbar);
+      var settingsMenu = renderSettings();
 
       // 2. Search input
       var searchWrap = document.createElement('div');
@@ -1727,10 +2105,14 @@
       var searchInput = document.createElement('input');
       searchInput.type = state.view === 'market' ? 'text' : 'search';
       searchInput.setAttribute('role', 'searchbox');
+      searchInput.setAttribute('data-focus-id', 'search');
       searchInput.className = 'lie-search';
+      focusTargets.search = searchInput;
       var preview = state.view === 'market' && state.marketPreview;
       var browsing = state.view === 'market' && !preview;
-      searchInput.placeholder = browsing ? '搜索词库名称、描述或标签…' : state.view === 'favorites' ? '搜索已收藏表情…' : '搜索素材库表情…';
+      searchInput.placeholder = browsing ? '搜索词库名称、标签、拼音或 ID…' :
+        state.view === 'recent' ? '搜索最近使用（中文 / 拼音 / ID）…' : '搜索当前分组（中文 / 拼音 / ID），切到「全部」可跨组搜索';
+      searchInput.title = searchInput.placeholder;
       searchInput.value = browsing ? state.marketQuery : preview ? preview.query : state.query;
       searchInput.addEventListener('input', function (e) {
         if (browsing) state.marketQuery = searchInput.value;
@@ -1746,31 +2128,94 @@
       // 3. View body
       if (state.view === 'favorites') {
         renderFavoritesBody();
+      } else if (state.view === 'recent') {
+        var recent = filterFavoriteItems(state.recent, state.query);
+        if (recent.length) renderEmojiGrid(recent.map(function (item) { return { item: item }; }), false, true);
+        else appendMarketText(panelEl, 'lie-empty', state.query.trim() ? '没有匹配的最近表情' : '暂无最近使用的行内表情');
       } else if (state.view === 'catalog') {
         renderCatalogBody();
       } else {
         renderMarketBody();
       }
 
-      if (prevSearchFocus) {
-        searchInput.focus();
-        if (typeof prevSearchPos === 'number') {
+      focusScope = JSON.stringify([state.view, state.activeCatalogId, state.allCatalogs, state.favoriteGroupId,
+        state.activeGroupId, preview && preview.pack.packUrl, searchInput.value]);
+      var sameScope = previousScope === focusScope;
+      if (gridScroll && sameScope) gridScroll.scrollTop = scrollTop;
+      var next = sameScope && previousSelection ? gridEntries.findIndex(function (entry) {
+        return entry.item === previousSelection.item || (state.view === 'recent' && entry.item.key === previousSelection.item.key);
+      }) : -1;
+      var moved = next >= 0 && next !== focusedIndex;
+      if (next === -1 && gridEntries.length) next = sameScope ? Math.max(0, Math.min(focusedIndex, gridEntries.length - 1)) : 0;
+      updateGridFocus(next, moved);
+      var mode = gridEntries.some(function (entry) { return entry.columns === 4; }) ?
+        (gridEntries.some(function (entry) { return entry.columns === 5; }) ? '插入/复制' : '复制') : '插入';
+      appendMarketText(panelEl, 'lie-shortcuts', '方向键选择 · ↵ ' + mode + ' · 右键/' + shortcutMod + 'D 收藏 · ' +
+        shortcutMod + '1-9 切组 · ' + shortcutMod + 'I 导入 · ' + shortcutMod + 'R 重试 · Esc 关闭');
+
+      var restoreTarget = prevFocusId && focusTargets[prevFocusId]
+        ? focusTargets[prevFocusId]
+        : (prevSearchFocus ? searchInput : (prevPanelFocus && !panelEl.contains(document.activeElement) ? panelEl : null));
+      if (restoreTarget && typeof restoreTarget.focus === 'function') {
+        restoreTarget.focus();
+        if (typeof prevSelStart === 'number' && typeof restoreTarget.setSelectionRange === 'function') {
           try {
-            searchInput.setSelectionRange(prevSearchPos, prevSearchPos);
+            restoreTarget.setSelectionRange(prevSelStart, prevSelEnd);
           } catch (e) {}
         }
       }
     }
 
     function renderFavoritesBody() {
+      var activeGroup = state.groups.find(function (g) { return g.id === state.favoriteGroupId; });
+      var byKey = new Map(state.favorites.map(function (item) { return [item.key, item]; }));
+      var groups = renderGroupStrip(state.groups, state.favoriteGroupId, function (id) {
+        state.favoriteGroupId = id;
+        state.groupEdit = null;
+        state.shownLimit = PAGE_SIZE;
+        renderPanel();
+      }, byKey);
+      groups.appendChild(panelButton('+ 新建分组', 'lie-group', function () { editGroup(null); }));
+      if (activeGroup) {
+        var controls = appendMarketText(panelEl, 'lie-market-tools', '');
+        controls.appendChild(panelButton('重命名', 'lie-btn', function () { editGroup(activeGroup); }));
+        controls.appendChild(panelButton('删除分组', 'lie-btn', function () {
+          var next = state.groups.filter(function (group) { return group.id !== activeGroup.id; });
+          if (!commitGroups(next)) return;
+          state.favoriteGroupId = '';
+          state.groupEdit = null;
+          renderPanel();
+          showToast('已删除分组，收藏保留');
+        }));
+      }
+      if (state.groupEdit) renderGroupForm();
       if (state.addingOpen && !state.editing) {
         var form = document.createElement('form');
-        form.className = 'lie-add-form';
+        form.className = 'lie-add-form lie-import-form';
         var input = document.createElement('textarea');
         input.className = 'lie-add-input';
+        input.setAttribute('data-focus-id', 'import-draft');
+        focusTargets['import-draft'] = input;
         input.placeholder = '粘贴文档表情、表格、JSON 或行内 key';
         input.setAttribute('aria-label', input.placeholder);
         input.value = state.importDraft;
+        input.spellcheck = false;
+        var targetGroup = document.createElement('input');
+        targetGroup.className = 'lie-add-input';
+        targetGroup.setAttribute('data-focus-id', 'import-group');
+        focusTargets['import-group'] = targetGroup;
+        targetGroup.placeholder = '目标分组（可选；留空仅收藏或保留 JSON 分组）';
+        targetGroup.setAttribute('aria-label', '目标分组');
+        targetGroup.setAttribute('list', 'lark-inline-emoji-import-groups');
+        targetGroup.value = state.importGroupName;
+        targetGroup.addEventListener('input', function () { state.importGroupName = targetGroup.value; });
+        var options = document.createElement('datalist');
+        options.id = 'lark-inline-emoji-import-groups';
+        state.groups.forEach(function (group) {
+          var option = document.createElement('option');
+          option.value = group.name;
+          options.appendChild(option);
+        });
         var submit = document.createElement('button');
         submit.type = 'submit';
         submit.className = 'lie-add-submit';
@@ -1786,6 +2231,7 @@
           await setInstalledCatalog(cat.id, cat, false);
           clearImport();
           state.view = 'catalog';
+          state.allCatalogs = false;
           state.activeCatalogId = cat.id;
           state.activeGroupId = '';
           state.shownLimit = PAGE_SIZE;
@@ -1805,6 +2251,7 @@
         function clearImport() {
           state.importDraft = '';
           state.importHint = '';
+          state.importGroupName = '';
           state.addingOpen = false;
         }
         input.addEventListener('input', function () { state.importHint = ''; syncImport(); });
@@ -1827,12 +2274,17 @@
           syncImport();
         });
         form.appendChild(input);
-        form.appendChild(submit);
-        form.appendChild(catalogButton);
+        form.appendChild(targetGroup);
+        form.appendChild(options);
+        var buttons = appendMarketText(form, 'lie-actions', '');
+        buttons.appendChild(submit);
+        buttons.appendChild(catalogButton);
         form.addEventListener('submit', function (e) {
           e.preventDefault();
           syncImport();
-          if (!parsed.inlineItems.length) {
+          state.importGroupName = targetGroup.value;
+          var groupName = normalizeGroupName(targetGroup.value);
+          if (!parsed.inlineItems.length && !(parsed.groups && parsed.groups.length && !groupName)) {
             showToast(
               parsed.imageKeys.length
                 ? '贴纸不能作为行内表情收藏，请导入为词库'
@@ -1841,10 +2293,30 @@
             return;
           }
           var merged = mergeFavorites(state.favorites, parsed.inlineItems);
-          state.favorites = merged.items;
-          saveFavoritesToStorage();
-          backfillFavoritesMetadata(parsed.inlineItems.map(function (it) { return it.key; }));
-          showToast(merged.added ? '已收藏 ' + merged.added + ' 个表情' : '这些表情已在收藏中');
+          var keys = parsed.inlineItems.map(function (it) { return it.key; });
+          var next = state.groups.slice();
+          var id = '';
+          if (groupName) {
+            id = mergeFavoriteGroup(next, groupName, keys);
+          } else if (parsed.groups) {
+            var favoriteKeys = new Set(merged.items.map(function (item) { return item.key; }));
+            parsed.groups.forEach(function (group) {
+              mergeFavoriteGroup(next, group.name, group.keys.filter(function (key) { return favoriteKeys.has(key); }), group.id);
+            });
+          }
+          if (groupName || (parsed.groups && parsed.groups.length)) {
+            if (!commitGroups(next, keys.length ? merged.items : undefined)) return;
+          } else {
+            if (!saveFavoritesToStorage(merged.items)) {
+              showToast('保存收藏失败，请检查本地存储空间');
+              return;
+            }
+            state.favorites = merged.items;
+          }
+          state.favoriteGroupId = id;
+          backfillFavoritesMetadata(keys);
+          showToast(groupName ? '已归入「' + groupName + '」' : merged.added ? '已收藏 ' + merged.added + ' 个表情' :
+            parsed.groups && parsed.groups.length ? '已导入分组' : '这些表情已在收藏中');
           clearImport();
           renderPanel();
         });
@@ -1853,17 +2325,15 @@
         panelEl.appendChild(hint);
       }
 
-      var q = state.query.trim().toLowerCase();
-      var list = state.favorites.filter(function (it) {
-        if (!q) return true;
-        return ((it.label || '') + ' ' + (it.key || '')).toLowerCase().indexOf(q) !== -1;
-      });
+      var q = state.query.trim();
+      var keys = activeGroup && new Set(activeGroup.keys);
+      var list = filterFavoriteItems(keys ? state.favorites.filter(function (item) { return keys.has(item.key); }) : state.favorites, q, activeGroup);
 
       if (!list.length) {
         var empty = document.createElement('div');
         empty.className = 'lie-empty';
-        empty.textContent = q ? '没有匹配的收藏表情' : '暂无收藏的行内表情';
-        if (!q) {
+        empty.textContent = q ? '没有匹配的收藏表情' : activeGroup ? '本组暂无表情，可在「全部」→「管理」中归组' : '暂无收藏的行内表情';
+        if (!q && !activeGroup) {
           var goBtn = document.createElement('button');
           goBtn.type = 'button';
           goBtn.className = 'lie-more';
@@ -1889,285 +2359,275 @@
         return;
       }
 
-      var scroll = document.createElement('div');
-      scroll.className = 'lie-scroll';
-      var grid = document.createElement('div');
-      grid.className = 'lie-grid';
+      renderEmojiGrid(list.map(function (item) { return { item: item }; }), state.editing, false);
+    }
 
-      for (var i = 0; i < list.length; i++) {
-        (function (item) {
-          var cell = document.createElement('span');
-          cell.className = 'lie-cell';
-          var pick = document.createElement('button');
-          pick.type = 'button';
-          pick.className = 'lie-pick';
-          pick.title = item.label || item.key;
-          pick.disabled = state.editing;
-          var media = document.createElement('span');
-          media.className = 'lie-media';
-          media.appendChild(createImgNode(item, null, item.label || item.key));
-          var lbl = document.createElement('span');
-          lbl.className = 'lie-label';
-          lbl.textContent = item.label || item.key;
-          pick.appendChild(media);
-          pick.appendChild(lbl);
-          pick.addEventListener('click', function () {
-            insertInlineEmoji(item);
+    function editGroup(group) {
+      state.addingOpen = false;
+      state.groupEdit = { id: group ? group.id : '', name: group ? group.name : '' };
+      renderPanel();
+      var input = panelEl.querySelector('.lie-group-form input');
+      if (input) input.focus();
+    }
+
+    function renderGroupForm() {
+      var edit = state.groupEdit;
+      var form = appendMarketText(panelEl, 'lie-add-form lie-group-form', '', 'form');
+      var input = document.createElement('input');
+      input.className = 'lie-add-input';
+      input.setAttribute('data-focus-id', 'group-name');
+      focusTargets['group-name'] = input;
+      input.placeholder = '分组名称';
+      input.setAttribute('aria-label', input.placeholder);
+      input.value = edit.name;
+      input.addEventListener('input', function () { edit.name = input.value; });
+      form.appendChild(input);
+      var submit = appendMarketText(form, 'lie-add-submit', '保存分组', 'button');
+      submit.type = 'submit';
+      form.appendChild(panelButton('取消', 'lie-btn', function () { state.groupEdit = null; renderPanel(); }));
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        edit.name = input.value;
+        var name = normalizeGroupName(edit.name);
+        if (!name || state.groups.some(function (g) { return g.name === name && g.id !== edit.id; })) {
+          showToast(name ? '已有同名分组' : '请输入分组名称');
+          return;
+        }
+        var next = state.groups.slice();
+        var index = next.findIndex(function (g) { return g.id === edit.id; });
+        var id = edit.id;
+        if (index === -1) id = mergeFavoriteGroup(next, name, []);
+        else next[index] = { id: id, name: name, keys: next[index].keys };
+        if (!commitGroups(next)) return;
+        state.favoriteGroupId = id;
+        state.groupEdit = null;
+        renderPanel();
+      });
+    }
+
+    function filterFavoriteItems(items, query, group) {
+      if (!query.trim()) return items;
+      if (group) return items.filter(function (item) { return matchEmojiQuery(item, query, [group.name]); });
+      var namesByKey = new Map();
+      state.groups.forEach(function (group) {
+        group.keys.forEach(function (key) {
+          if (!namesByKey.has(key)) namesByKey.set(key, []);
+          namesByKey.get(key).push(group.name);
+        });
+      });
+      return items.filter(function (item) { return matchEmojiQuery(item, query, namesByKey.get(item.key)); });
+    }
+
+    function renderGroupStrip(groups, activeId, select, favorites) {
+      var strip = appendMarketText(panelEl, 'lie-groups', '');
+      strip.setAttribute('aria-label', favorites ? '我的分组' : '词库分组');
+      var active;
+      [{ id: '', name: '全部' }].concat(groups).forEach(function (group) {
+        var items = favorites && group.keys;
+        var pick = panelButton(items ? group.name + ' (' + items.length + ')' : group.name, 'lie-group', function () {
+          select(group.id);
+        });
+        if (items) {
+          pick.title = pick.textContent;
+          var firstKey = items.find(function (key) {
+            var item = favorites.get(key);
+            return item && (item.imageKey || (state.remotePreview && item.imageUrl));
           });
-          cell.appendChild(pick);
-
-          if (state.editing) {
-            var rm = document.createElement('button');
-            rm.type = 'button';
-            rm.className = 'lie-remove';
-            rm.title = '移除收藏';
-            rm.textContent = '×';
-            rm.addEventListener('click', function (e) {
-              e.stopPropagation();
-              state.favorites = state.favorites.filter(function (f) {
-                return f.key !== item.key;
-              });
-              saveFavoritesToStorage();
-              renderPanel();
-            });
-            cell.appendChild(rm);
-          }
-          grid.appendChild(cell);
-        })(list[i]);
-      }
-
-      scroll.appendChild(grid);
-      panelEl.appendChild(scroll);
+          if (firstKey) pick.insertBefore(createImgNode(favorites.get(firstKey), null, ''), pick.firstChild);
+        } else if (group.count != null) pick.title = group.name + ' (' + group.count + ')';
+        if (group.id === activeId) active = pick;
+        pick.setAttribute('data-active', String(group.id === activeId));
+        strip.appendChild(pick);
+        if (group.id) groupButtons.push(pick);
+      });
+      strip.addEventListener('scroll', function () { updateGroupFade(strip); });
+      setTimeout(function () {
+        if (active && active.scrollIntoView) active.scrollIntoView({ inline: 'center', block: 'nearest' });
+        updateGroupFade(strip);
+      }, 0);
+      return strip;
     }
 
     function renderCatalogBody() {
       var cat = getActiveCatalog();
-      if (!cat) {
-        var empty = document.createElement('div');
-        empty.className = 'lie-empty';
-        empty.textContent = '暂无已装词库，可在「市场」安装或从「收藏」导入';
-        panelEl.appendChild(empty);
-        return;
-      }
-
-      // Source tabs
-      var sourcesEl = document.createElement('div');
-      sourcesEl.className = 'lie-sources';
-      for (var s = 0; s < state.catalogs.length; s++) {
-        (function (c) {
-          var btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'lie-source';
-          btn.setAttribute('data-active', c.id === cat.id ? 'true' : 'false');
-          btn.title = c.name + ' (' + c.items.length + ')';
-          btn.innerHTML = '<span>' + escapeHtml(c.name) + '</span><span class="lie-source-count">' + c.items.length + '</span>';
-          btn.addEventListener('click', function () {
-            if (state.activeCatalogId === c.id) return;
-            state.activeCatalogId = c.id;
-            state.activeGroupId = '';
-            state.shownLimit = PAGE_SIZE;
-            renderPanel();
-          });
-          sourcesEl.appendChild(btn);
-        })(state.catalogs[s]);
-      }
-      panelEl.appendChild(sourcesEl);
-      if (state.installedCatalogs.includes(cat)) {
-        var tools = document.createElement('div');
-        tools.className = 'lie-market-tools';
-        tools.appendChild(panelButton('卸载词库', 'lie-btn', async function () {
-          await setInstalledCatalog(cat.id, null);
-          showToast('已卸载词库');
-        }));
-        panelEl.appendChild(tools);
-      }
-      renderCatalogGrid(cat, false);
-    }
-
-    function renderCatalogGrid(cat, preview) {
-      // Group strip
-      if (cat.groups.length > 1) {
-        var groupsEl = document.createElement('div');
-        groupsEl.className = 'lie-groups';
-        var allBtn = document.createElement('button');
-        allBtn.type = 'button';
-        allBtn.className = 'lie-group';
-        allBtn.setAttribute('data-active', state.activeGroupId === '' ? 'true' : 'false');
-        allBtn.textContent = '全部';
-        allBtn.addEventListener('click', function () {
+      var sources = appendMarketText(panelEl, 'lie-sources', '');
+      var all = panelButton('全部词库', 'lie-source', function () {
+        state.allCatalogs = true;
+        state.activeGroupId = '';
+        state.shownLimit = PAGE_SIZE;
+        renderPanel();
+      });
+      all.setAttribute('data-active', String(state.allCatalogs));
+      sources.appendChild(all);
+      state.catalogs.forEach(function (c) {
+        var btn = panelButton('', 'lie-source', function () {
+          if (!state.allCatalogs && state.activeCatalogId === c.id) return;
+          state.allCatalogs = false;
+          state.activeCatalogId = c.id;
           state.activeGroupId = '';
           state.shownLimit = PAGE_SIZE;
           renderPanel();
         });
-        groupsEl.appendChild(allBtn);
-
-        for (var g = 0; g < cat.groups.length; g++) {
-          (function (grp) {
-            var gBtn = document.createElement('button');
-            gBtn.type = 'button';
-            gBtn.className = 'lie-group';
-            gBtn.setAttribute('data-active', state.activeGroupId === grp.id ? 'true' : 'false');
-            gBtn.title = grp.name + ' (' + grp.count + ')';
-            gBtn.textContent = grp.name;
-            gBtn.addEventListener('click', function () {
-              state.activeGroupId = grp.id;
-              state.shownLimit = PAGE_SIZE;
-              renderPanel();
-            });
-            groupsEl.appendChild(gBtn);
-          })(cat.groups[g]);
-        }
-        groupsEl.addEventListener('scroll', function () {
-          updateGroupFade(groupsEl);
-        });
-        panelEl.appendChild(groupsEl);
-        (function (ge) {
-          var sync = function () {
-            var act = ge.querySelector('.lie-group[data-active="true"]');
-            if (act && typeof act.scrollIntoView === 'function') {
-              try {
-                act.scrollIntoView({ behavior: 'instant', inline: 'center', block: 'nearest' });
-              } catch (e) {
-                act.scrollIntoView(false);
-              }
-            }
-            updateGroupFade(ge);
-          };
-          sync();
-          setTimeout(sync, 0);
-        })(groupsEl);
+        btn.setAttribute('data-active', String(!state.allCatalogs && c === cat));
+        btn.title = c.name + ' (' + c.items.length + ')';
+        appendMarketText(btn, '', c.name, 'span');
+        appendMarketText(btn, 'lie-source-count', String(c.items.length), 'span');
+        sources.appendChild(btn);
+      });
+      if (state.allCatalogs) {
+        var results = allCatalogMatches(state.query);
+        appendMarketText(panelEl, 'lie-meta lie-hint', '已装词库 + 收藏 / 我的分组 · 共 ' + results.length + ' 项');
+        if (results.length) renderEmojiGrid(results, false, true);
+        else appendMarketText(panelEl, 'lie-empty', '没有匹配的表情');
+        return;
       }
+      if (!cat) {
+        appendMarketText(panelEl, 'lie-empty', '暂无已装词库，可在「市场」安装或从「收藏」导入');
+        return;
+      }
+      if (state.installedCatalogs.includes(cat)) {
+        var tools = appendMarketText(panelEl, 'lie-market-tools', '');
+        tools.appendChild(panelButton('卸载词库', 'lie-btn', async function () {
+          await setInstalledCatalog(cat.id, null);
+          showToast('已卸载词库');
+        }));
+      }
+      renderCatalogGrid(cat, false);
+    }
 
+    function allCatalogMatches(query) {
+      var inline = new Map();
+      var stickers = new Map();
+      var favorites = new Map(filterFavoriteItems(state.favorites, query).map(function (item) { return [item.key, item]; }));
+      state.catalogs.forEach(function (cat) {
+        var items = cat.kind === 'inline' ? inline : stickers;
+        cat.items.forEach(function (item) {
+          var key = cat.kind === 'inline' ? item.key : item.imageKey || item.imageUrl;
+          if (!key || items.has(key)) return;
+          if (matchEmojiQuery(item, query, [cat.name])) items.set(key, { item: item, catalog: cat });
+          else if (items === inline && favorites.has(key)) items.set(key, { item: favorites.get(key) });
+        });
+      });
+      favorites.forEach(function (item, key) { if (!inline.has(key)) inline.set(key, { item: item }); });
+      return Array.from(inline.values()).concat(Array.from(stickers.values()));
+    }
+
+    function renderCatalogGrid(cat, preview) {
+      if (cat.groups.length) renderGroupStrip(cat.groups, state.activeGroupId, function (id) {
+        state.activeGroupId = id;
+        state.shownLimit = PAGE_SIZE;
+        renderPanel();
+      });
       var query = preview ? state.marketPreview.query : state.query;
       var matched = filterCatalogItems(cat, state.activeGroupId, query);
       var isInline = cat.kind === 'inline';
-
-      // Meta row
-      var metaEl = document.createElement('div');
-      metaEl.className = 'lie-meta';
-      var hintEl = document.createElement('span');
-      hintEl.className = 'lie-hint';
-      hintEl.textContent = query.trim()
-        ? '共 ' + matched.length + ' 个结果'
-        : isInline
-        ? '点击直接插入 · 点星标收藏'
-        : '点击复制贴纸图片 · ⌘V 粘贴发送';
-      metaEl.appendChild(hintEl);
-
-      if (isInline && (state.activeGroupId || (preview && cat.groups.length === 1)) && matched.length > 0) {
-        var batchBtn = document.createElement('button');
-        batchBtn.type = 'button';
-        batchBtn.className = 'lie-batch';
-        batchBtn.textContent = '收藏本组 (' + matched.length + ')';
-        batchBtn.addEventListener('click', function () {
+      var meta = appendMarketText(panelEl, 'lie-meta', '');
+      appendMarketText(meta, 'lie-hint', query.trim() ? '共 ' + matched.length + ' 个结果' :
+        isInline ? '点击直接插入 · 点星标收藏' : '点击复制贴纸图片 · ⌘V 粘贴发送', 'span');
+      if (isInline && (state.activeGroupId || (preview && cat.groups.length === 1)) && matched.length) {
+        meta.appendChild(panelButton('收藏本组 (' + matched.length + ')', 'lie-batch', function () {
           var res = mergeFavorites(state.favorites, matched);
           state.favorites = res.items;
           saveFavoritesToStorage();
+          backfillFavoritesMetadata(matched.map(function (item) { return item.key; }));
           showToast(res.added ? '已收藏 ' + res.added + ' 个表情' : '本组表情已全部在收藏中');
           renderPanel();
-        });
-        metaEl.appendChild(batchBtn);
+        }));
       }
-      panelEl.appendChild(metaEl);
+      if (matched.length) renderEmojiGrid(matched.map(function (item) { return { item: item, catalog: cat }; }), false, true);
+      else appendMarketText(panelEl, 'lie-empty', '没有匹配的表情');
+    }
 
-      if (!matched.length) {
-        var noMatch = document.createElement('div');
-        noMatch.className = 'lie-empty';
-        noMatch.textContent = '没有匹配的表情';
-        panelEl.appendChild(noMatch);
-        return;
-      }
+    function renderMembership(cell, item) {
+      if (!state.groups.length) return;
+      var select = document.createElement('select');
+      select.className = 'lie-membership';
+      select.setAttribute('aria-label', '调整「' + item.label + '」的分组');
+      appendMarketText(select, '', '归组…', 'option').value = '';
+      state.groups.forEach(function (group) {
+        appendMarketText(select, '', (group.keys.includes(item.key) ? '移出 ' : '加入 ') + group.name, 'option').value = group.id;
+      });
+      select.addEventListener('change', function () {
+        var group = state.groups.find(function (g) { return g.id === select.value; });
+        if (!group) return;
+        var removing = group.keys.includes(item.key);
+        var keys = removing ? group.keys.filter(function (key) { return key !== item.key; }) : group.keys.concat(item.key);
+        var next = state.groups.map(function (g) { return g.id === group.id ? { id: g.id, name: g.name, keys: keys } : g; });
+        if (!commitGroups(next)) { select.value = ''; return; }
+        showToast((removing ? '已移出「' : '已加入「') + group.name + '」');
+        renderPanel();
+      });
+      cell.appendChild(select);
+    }
 
-      var scroll = document.createElement('div');
-      scroll.className = 'lie-scroll';
-      var grid = document.createElement('div');
-      grid.className = isInline ? 'lie-grid' : 'lie-grid lie-grid--stickers';
+    function renderEmojiGrid(results, editing, paginate) {
+      var scroll = appendMarketText(panelEl, 'lie-scroll', '');
+      gridScroll = scroll;
+      gridTotal = results.length;
+      var limit = paginate ? Math.min(results.length, state.shownLimit) : results.length;
       var favSet = favoriteKeySet();
-      var sliceCount = Math.min(matched.length, state.shownLimit);
-
-      for (var i = 0; i < sliceCount; i++) {
-        (function (item) {
-          if (isInline) {
-            var cell = document.createElement('span');
-            cell.className = 'lie-cell';
-            var pick = document.createElement('button');
-            pick.type = 'button';
-            pick.className = 'lie-pick';
-            pick.title = item.label;
-            var media = document.createElement('span');
-            media.className = 'lie-media';
-            media.appendChild(createImgNode(item, cat, item.label));
-            var lbl = document.createElement('span');
-            lbl.className = 'lie-label';
-            lbl.textContent = item.label;
-            pick.appendChild(media);
-            pick.appendChild(lbl);
-            pick.addEventListener('click', function () {
-              insertInlineEmoji(item);
-            });
-            cell.appendChild(pick);
-
-            if (item.key) {
-              var starred = Boolean(favSet[item.key]);
-              var starBtn = document.createElement('button');
-              starBtn.type = 'button';
-              starBtn.className = 'lie-star';
-              starBtn.setAttribute('data-starred', starred ? 'true' : 'false');
-              starBtn.title = starred ? '取消收藏' : '加入收藏';
-              starBtn.textContent = starred ? '★' : '☆';
-              starBtn.addEventListener('click', function (e) {
-                e.stopPropagation();
-                if (starred) {
-                  state.favorites = state.favorites.filter(function (f) {
-                    return f.key !== item.key;
-                  });
-                } else {
-                  state.favorites = mergeFavorites(state.favorites, [item]).items;
-                }
-                saveFavoritesToStorage();
-                renderPanel();
-              });
-              cell.appendChild(starBtn);
-            }
-            grid.appendChild(cell);
-          } else {
-            var sBtn = document.createElement('button');
-            sBtn.type = 'button';
-            sBtn.className = 'lie-sticker';
-            sBtn.title = item.label;
-            var sMedia = document.createElement('span');
-            sMedia.className = 'lie-sticker-media';
-            var sImg = createImgNode(item, cat, item.label);
-            sMedia.appendChild(sImg);
-            var sLbl = document.createElement('span');
-            sLbl.className = 'lie-label';
-            sLbl.textContent = item.label;
-            sBtn.appendChild(sMedia);
-            sBtn.appendChild(sLbl);
-            sBtn.addEventListener('click', function () {
-              copyStickerImage(item, cat, sImg.tagName === 'IMG' ? sImg : null);
-            });
-            grid.appendChild(sBtn);
-          }
-        })(matched[i]);
-      }
-      scroll.appendChild(grid);
-
-      if (sliceCount < matched.length) {
-        var moreWrap = document.createElement('div');
-        moreWrap.className = 'lie-more-wrap';
-        var moreBtn = document.createElement('button');
-        moreBtn.type = 'button';
-        moreBtn.className = 'lie-more';
-        moreBtn.textContent = '加载更多（' + sliceCount + '/' + matched.length + '）';
-        moreBtn.addEventListener('click', function () {
+      var grid;
+      var columns;
+      results.slice(0, limit).forEach(function (entry, index) {
+        var item = entry.item;
+        var cat = entry.catalog;
+        var sticker = cat && cat.kind === 'sticker-image';
+        var width = sticker ? 4 : 5;
+        if (columns !== width) {
+          columns = width;
+          grid = appendMarketText(scroll, sticker ? 'lie-grid lie-grid--stickers' : 'lie-grid', '');
+        }
+        var cell = appendMarketText(grid, 'lie-cell', '', 'span');
+        var label = item.label || item.key;
+        var img = createImgNode(item, cat, label);
+        var action = function () {
+          if (sticker) copyStickerImage(item, cat, img.tagName === 'IMG' ? img : null);
+          else if (!editing) insertInlineEmoji(item);
+        };
+        var pick = panelButton('', sticker ? 'lie-sticker' : 'lie-pick', function () {
+          updateGridFocus(index);
+          action();
+        });
+        pick.disabled = editing;
+        pick.title = label;
+        pick.addEventListener('focus', function () { updateGridFocus(index); });
+        appendMarketText(pick, sticker ? 'lie-sticker-media' : 'lie-media', '', 'span').appendChild(img);
+        appendMarketText(pick, 'lie-label', label, 'span');
+        cell.appendChild(pick);
+        gridEntries.push({ cell: cell, item: item, action: action, columns: width });
+        if (sticker || !item.key) return;
+        cell.addEventListener('contextmenu', function (e) {
+          e.preventDefault();
+          e.stopPropagation();
+          updateGridFocus(index);
+          toggleFavorite(item);
+        });
+        if (editing) {
+          var remove = panelButton('×', 'lie-remove', function (e) {
+            e.stopPropagation();
+            if (removeFavorite(item.key)) renderPanel();
+          });
+          remove.title = '移除收藏';
+          cell.appendChild(remove);
+          renderMembership(cell, item);
+        } else if (state.view !== 'favorites') {
+          var starred = Boolean(favSet[item.key]);
+          var star = panelButton(starred ? '★' : '☆', 'lie-star', function (e) {
+            e.stopPropagation();
+            toggleFavorite(item);
+          });
+          star.title = starred ? '取消收藏' : '加入收藏';
+          star.setAttribute('data-starred', String(starred));
+          cell.appendChild(star);
+        }
+      });
+      if (limit < results.length) {
+        var more = appendMarketText(scroll, 'lie-more-wrap', '');
+        more.appendChild(panelButton('加载更多（' + limit + '/' + results.length + '）', 'lie-more', function () {
           state.shownLimit += PAGE_SIZE;
           renderPanel();
-        });
-        moreWrap.appendChild(moreBtn);
-        scroll.appendChild(moreWrap);
+        }));
       }
-      panelEl.appendChild(scroll);
     }
 
     // Market names, labels and messages use textContent, never HTML interpolation.
@@ -2266,7 +2726,8 @@
         if (entry.error && !registryRequests.has(source.url)) errors.push(label + '：' + entry.error);
         if (registry) registry.packs.forEach(function (pack) {
           if (!isPackPermitted(pack)) return;
-          if (!q || [pack.name, pack.description].concat(pack.tags).join(' ').toLowerCase().includes(q)) packs.push(pack);
+          if (matchEmojiQuery(pack, q, [pack.description].concat(pack.tags)) ||
+            (q && [pack.name, pack.description].concat(pack.tags).join(' ').toLowerCase().includes(q))) packs.push(pack);
         });
       });
       panelEl.appendChild(sources);
@@ -2292,6 +2753,8 @@
       form.className = 'lie-add-form';
       var input = document.createElement('input');
       input.className = 'lie-add-input';
+      input.setAttribute('data-focus-id', 'market-url');
+      focusTargets['market-url'] = input;
       input.placeholder = 'https://…/registry.json 或词库 JSON';
       input.setAttribute('aria-label', '市场或词库链接');
       input.value = state.marketInput;
@@ -2369,6 +2832,7 @@
       card.className = 'lie-pack';
       async function open() {
         var preview = { pack: pack, query: '' };
+        state.marketForm = false;
         state.marketPreview = preview;
         state.activeGroupId = '';
         state.shownLimit = PAGE_SIZE;
@@ -2378,13 +2842,9 @@
         if (state.marketPreview === preview) renderMarketIfOpen();
       }
       card.addEventListener('click', open);
-      if (pack.coverUrl) {
-        var image = document.createElement('img');
+      if (pack.coverUrl && state.remotePreview) {
+        var image = createImgNode({ imageUrl: pack.coverUrl }, { _marketMedia: true }, '');
         image.className = 'lie-pack-cover';
-        image.loading = 'lazy';
-        image.alt = '';
-        image.referrerPolicy = 'no-referrer';
-        image.src = pack.coverUrl;
         card.appendChild(image);
       } else appendMarketText(card, 'lie-pack-cover', '✦', 'span');
       var info = appendMarketText(card, 'lie-pack-info', '');
@@ -2415,7 +2875,7 @@
         var total = 0;
         for (var i = 0; i < state.catalogs.length; i++) total += state.catalogs[i].items.length;
         var api = window.__LARK_INLINE_EMOJI__ || {};
-        api.version = '0.3.2';
+        api.version = VERSION;
         api.state = state;
         api.favoritesCount = state.favorites.length;
         api.catalogsCount = state.catalogs.length;
@@ -2482,6 +2942,18 @@
 
     function bootData() {
       state.favorites = loadFavoritesFromStorage();
+      state.groups = normalizeFavoriteGroups(readStorage(GROUPS_LS_KEY));
+      var recent = readStorage(RECENT_LS_KEY);
+      if (Array.isArray(recent)) {
+        var byKey = new Map();
+        for (var row of recent) {
+          var item = normalizeRecent(row);
+          if (item && !byKey.has(item.key)) byKey.set(item.key, item);
+          if (byKey.size === RECENT_LIMIT) break;
+        }
+        state.recent = Array.from(byKey.values());
+      }
+      state.remotePreview = readStorage(REMOTE_PREVIEW_LS_KEY) !== false;
       var markets = window.__LARK_INLINE_EMOJI_MARKETS__;
       configuredMarkets = Array.isArray(markets) ? markets : [];
       var savedMarkets = readStorage(MARKET_STORAGE_KEY);
@@ -2623,6 +3095,64 @@
       return { key: key, label: label || key, imageKey: imageKey };
     }
 
+    function handlePanelKey(e) {
+      var key = String(e.key || '').toLowerCase();
+      var inside = panelEl.contains(e.target) || panelEl.contains(document.activeElement);
+      if (!inside && key !== 'escape') return;
+      var entry = gridEntries[focusedIndex];
+      var deltas = entry && { arrowup: -entry.columns, arrowdown: entry.columns, arrowleft: -1, arrowright: 1 };
+      var target = panelEl.contains(e.target) ? e.target : document.activeElement;
+      var formInput = target && (!target.classList || !target.classList.contains('lie-search')) &&
+        /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName);
+      var action;
+      if (key === 'escape') {
+        action = function () {
+          if (!inside) { closeOverlay(); return; }
+          if (state.addingOpen) state.addingOpen = false;
+          else if (state.groupEdit) state.groupEdit = null;
+          else if (state.marketPreview && state.view === 'market') {
+            state.marketPreview = null;
+            state.activeGroupId = '';
+            state.shownLimit = PAGE_SIZE;
+          } else if (state.marketForm && state.view === 'market') state.marketForm = false;
+          else if (state.settingsOpen) state.settingsOpen = false;
+          else { closeOverlay(); return; }
+          renderPanel();
+          var search = panelEl.querySelector('.lie-search');
+          if (search) search.focus();
+        };
+      } else if ((isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) && !e.altKey && !e.shiftKey) {
+        if (/^[1-9]$/.test(key) && groupButtons[Number(key) - 1]) {
+          action = function () { groupButtons[Number(key) - 1].click(); };
+        } else if (key === 'd' && entry && entry.item.key) action = function () { toggleFavorite(entry.item); };
+        else if (key === 'i') action = toggleImport;
+        else if (key === 'r') action = retryPreviews;
+      } else if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && entry && !formInput) {
+        if (key === 'enter' && !state.editing && !(target && target.tagName === 'BUTTON' && target.classList &&
+          !target.classList.contains('lie-pick') && !target.classList.contains('lie-sticker'))) {
+          action = function () {
+            entry.action();
+            if (state.open && !panelEl.contains(document.activeElement)) (panelEl.querySelector('.lie-search') || panelEl).focus();
+          };
+        }
+        else if (Object.prototype.hasOwnProperty.call(deltas, key)) {
+          action = function () {
+            var next = Math.max(0, Math.min(focusedIndex + deltas[key], gridTotal - 1));
+            if (next >= gridEntries.length) {
+              state.shownLimit += PAGE_SIZE;
+              renderPanel();
+            }
+            updateGridFocus(next, true);
+          };
+        }
+      }
+      if (action) {
+        e.preventDefault();
+        e.stopPropagation();
+        action();
+      }
+    }
+
     function attachListeners() {
       // Track active chat editor whenever user focuses a chat composer
       document.addEventListener(
@@ -2644,18 +3174,16 @@
       document.addEventListener(
         'keydown',
         function (e) {
-          if (e.key === 'Escape' && state.open) {
-            e.preventDefault();
-            e.stopPropagation();
-            closeOverlay();
-            return;
-          }
+          if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
           if (e.altKey && e.shiftKey && (e.code === 'KeyE' || e.key === 'E' || e.key === 'e')) {
             e.preventDefault();
             e.stopPropagation();
             if (state.open) closeOverlay();
-            else openOverlay();
-          }
+            else {
+              openOverlay();
+              (panelEl.querySelector('.lie-search') || panelEl).focus();
+            }
+          } else if (state.open) handlePanelKey(e);
         },
         true
       );
@@ -2678,6 +3206,7 @@
       document.addEventListener(
         'contextmenu',
         function (e) {
+          if (panelEl && panelEl.contains(e.target)) return;
           var item = extractEmojiFromElement(e.target);
           if (item) {
             showQuickSave(item, e.clientX, e.clientY);
@@ -2716,7 +3245,7 @@
       bootData();
       var ctrl = attachListeners();
       window.__LARK_INLINE_EMOJI__ = {
-        version: '0.3.2',
+        version: VERSION,
         state: state,
         open: openOverlay,
         close: closeOverlay,
@@ -2735,6 +3264,7 @@
 
     window.__LARK_INLINE_EMOJI_UTILS__ = {
       parseEmojiImportInput: parseEmojiImportInput,
+      matchEmojiQuery: matchEmojiQuery,
       normalizeRemoteCatalog: normalizeRemoteCatalog,
       parseMarketRegistry: parseMarketRegistry,
       resolvePackUrl: resolvePackUrl,
