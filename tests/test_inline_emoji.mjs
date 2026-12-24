@@ -481,7 +481,7 @@ test('live bundle data takes precedence over late embedded bundle without clobbe
 
   win.__LARK_INLINE_EMOJI_START__();
   const api = win.__LARK_INLINE_EMOJI__;
-  assert.equal(api.version, '0.3.1');
+  assert.equal(api.version, '0.3.2');
   assert.equal(typeof api.open, 'function');
   assert.equal(typeof api.close, 'function');
   assert.equal(typeof api.insertInlineEmoji, 'function');
@@ -583,4 +583,199 @@ test('tenant market packs probe Feishu SDK permissions, fail closed without perm
   await flush();
   await flush();
   assert.ok(findNode(flaky.panel, (n) => n.textContent === 'Permitted Tenant Pack'));
+});
+
+test('extractEmojiFromElement and importHtml handle Feishu .larkw-emoji__wrapper sibling img DOM', () => {
+  const { utils } = loadPluginInSandbox();
+  assert.equal(typeof utils.extractEmojiFromElement, 'function');
+
+  // Exact Feishu chat message DOM: <span id="key" class="larkw-emoji__wrapper"><img src=".../v3_..." /><span class="larkw-emoji__copy" data-lark-emoji-key="key">[WidePill]</span></span>
+  const wrapper = fakeNode('span', { id: '7000000000000000099', class: 'larkw-emoji__wrapper' });
+  const img = fakeNode('img', {
+    class: 'larkw-emoji__img',
+    alt: 'WidePill',
+    src: 'https://s3-imfile.feishucdn.com/static-resource/v1/v3_0000_wide',
+  });
+  const copy = fakeNode('span', {
+    class: 'larkw-emoji__copy',
+    'data-lark-emoji-key': '7000000000000000099',
+  }, '[WidePill]');
+  img.parentElement = wrapper;
+  copy.parentElement = wrapper;
+  wrapper.children.push(img, copy);
+  wrapper.querySelector = (sel) => (sel === 'img' ? img : sel === '[data-lark-emoji-key]' ? copy : null);
+  img.closest = (sel) => (sel.includes('.larkw-emoji__wrapper') ? wrapper : null);
+  copy.closest = (sel) => (sel.includes('[data-lark-emoji-key]') ? copy : sel.includes('.larkw-emoji__wrapper') ? wrapper : null);
+
+  // Right-click directly on <img>
+  const fromImg = utils.extractEmojiFromElement(img);
+  assert.deepEqual(plain(fromImg), {
+    key: '7000000000000000099',
+    label: 'WidePill',
+    imageKey: 'v3_0000_wide',
+  });
+
+  // Right-click on sibling .larkw-emoji__copy
+  const fromCopy = utils.extractEmojiFromElement(copy);
+  assert.deepEqual(plain(fromCopy), {
+    key: '7000000000000000099',
+    label: 'WidePill',
+    imageKey: 'v3_0000_wide',
+  });
+
+  // Clipboard HTML paste where <img> is sibling of [data-lark-emoji-key]
+  const template = fakeNode('template');
+  template.content = { querySelectorAll: () => [copy] };
+  const ctx = startPlugin({}, template);
+  const pasted = ctx.utils.parseEmojiImportInput('', '<span class="larkw-emoji__wrapper"><img src="https://s3-imfile.feishucdn.com/static-resource/v1/v3_0000_wide"><span data-lark-emoji-key="7000000000000000099">[WidePill]</span></span>');
+  assert.equal(pasted.inlineItems[0].imageKey, 'v3_0000_wide');
+});
+
+test('favorites missing imageKey auto-backfill via Feishu SDK GetEmojisRequest and persist', async () => {
+  const calls = [];
+  const seeded = JSON.stringify([{ key: '7000000000000000099', label: '7000000000000000099', imageKey: '', addedAt: 1 }]);
+  const storage = new Map([['lark_inline_emoji_favorites_v1', seeded]]);
+  const localStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+  const ctx = startPlugin({
+    localStorage,
+    LarkAPI: {
+      transport: {
+        callSdkApi: async (cmd, payload) => {
+          calls.push([cmd, payload]);
+          return {
+            data: {
+              emojis: {
+                '7000000000000000099': {
+                  key: '7000000000000000099',
+                  imageKey: 'v3_0000_wide',
+                  text: 'WidePill',
+                },
+              },
+            },
+          };
+        },
+      },
+    },
+  });
+  await flush();
+  await flush();
+  assert.equal(calls.length, 1);
+  assert.match(calls[0][0], /^4140\|im\.v1\.GetEmojisRequest/);
+  assert.deepEqual(plain(calls[0][1].triggerKeys), ['7000000000000000099']);
+  assert.equal(ctx.api.state.favorites[0].imageKey, 'v3_0000_wide');
+  assert.equal(ctx.api.state.favorites[0].label, 'WidePill');
+  const persisted = JSON.parse(storage.get('lark_inline_emoji_favorites_v1'));
+  assert.equal(persisted[0].imageKey, 'v3_0000_wide');
+  const imgNode = findNode(ctx.panel, (n) => n.tagName === 'IMG');
+  assert.ok(imgNode, 'backfilled favorite should render <img> instead of .lie-fallback text');
+  assert.equal(imgNode.src, 'native-resource://sdk/image?key=v3_0000_wide');
+});
+
+test('computeOverlayRect clamps overflowing native panel into viewport and openOverlay brings portal above lark-emoji-kit', () => {
+  const { utils } = loadPluginInSandbox();
+  assert.equal(typeof utils.computeOverlayRect, 'function');
+
+  // Native panel pushed above viewport (top < 0) and overflowing right/bottom edges
+  const clamped = utils.computeOverlayRect(
+    { left: 980, top: -48, width: 380, height: 920 },
+    null,
+    { width: 1280, height: 800 }
+  );
+  assert.ok(clamped.top >= 8, `top must be >= 8, got ${clamped.top}`);
+  assert.ok(clamped.left >= 8, `left must be >= 8, got ${clamped.left}`);
+  assert.ok(clamped.left + clamped.width <= 1280 - 8, 'right edge must stay inside viewport');
+  assert.ok(clamped.top + clamped.height <= 800 - 8, 'bottom edge must stay inside viewport');
+
+  // Portal z-order: #lark-emoji-kit-portal appended AFTER #lark-inline-emoji-portal
+  const ctx = loadPluginInSandbox({ setTimeout: () => 0, innerWidth: 1280, innerHeight: 800 });
+  const doc = ctx.sandbox.document;
+  function makeDomNode(tag) {
+    const n = fakeNode(tag);
+    n.parentNode = null;
+    n.appendChild = function (child) {
+      if (child.parentNode) {
+        const idx = child.parentNode.children.indexOf(child);
+        if (idx >= 0) child.parentNode.children.splice(idx, 1);
+      }
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    };
+    Object.defineProperty(n, 'nextSibling', {
+      get() {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.children.indexOf(this);
+        return idx >= 0 && idx + 1 < this.parentNode.children.length ? this.parentNode.children[idx + 1] : null;
+      },
+    });
+    n.contains = function (target) {
+      if (this === target) return true;
+      return this.children.some((c) => c.contains && c.contains(target));
+    };
+    return n;
+  }
+  doc.createElement = makeDomNode;
+  doc.head = makeDomNode('head');
+  doc.body = makeDomNode('body');
+  doc.documentElement = makeDomNode('html');
+  doc.getElementById = (id) => findNode(doc.body, (node) => node.id === id) || findNode(doc.head, (node) => node.id === id);
+  ctx.sandbox.__LARK_INLINE_EMOJI_START__();
+  const liePortal = doc.body.children.find((c) => c.id === 'lark-inline-emoji-portal');
+  const lekPortal = makeDomNode('div');
+  lekPortal.id = 'lark-emoji-kit-portal';
+  doc.body.appendChild(lekPortal);
+  assert.equal(doc.body.children[doc.body.children.length - 1].id, 'lark-emoji-kit-portal');
+
+  ctx.sandbox.__LARK_INLINE_EMOJI__.open();
+  assert.equal(doc.body.children[doc.body.children.length - 1], liePortal, 'opening overlay must bring #lark-inline-emoji-portal above #lark-emoji-kit-portal');
+
+  // CSS allows wide aspect ratio emojis without fixed 34x34 squish
+  const styleEl = findNode(doc.head, (n) => n.id === 'lark-inline-emoji-style');
+  assert.match(styleEl.textContent, /\.lie-media img\{[^}]*width:auto;max-width:100%;object-fit:contain/);
+});
+
+test('broken image falls back from native-resource to CDN and finally to text span', () => {
+  const storage = new Map([
+    ['lark_inline_emoji_favorites_v1', JSON.stringify([{ key: '7000000000000000099', label: 'WidePill', imageKey: 'v3_0000_broken', addedAt: 1 }])],
+  ]);
+  const localStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+  const ctx = loadPluginInSandbox({ setTimeout: () => 0, localStorage });
+  const doc = ctx.sandbox.document;
+  function makeNode(tag) {
+    const n = fakeNode(tag);
+    n.parentNode = null;
+    n.appendChild = function (c) { c.parentNode = this; this.children.push(c); return c; };
+    n.replaceChild = function (next, prev) {
+      const idx = this.children.indexOf(prev);
+      if (idx >= 0) { next.parentNode = this; this.children[idx] = next; }
+      return prev;
+    };
+    return n;
+  }
+  doc.createElement = makeNode;
+  doc.head = makeNode('head');
+  doc.body = makeNode('body');
+  doc.documentElement = makeNode('html');
+  doc.getElementById = (id) => findNode(doc.body, (node) => node.id === id) || findNode(doc.head, (node) => node.id === id);
+  ctx.sandbox.__LARK_INLINE_EMOJI_START__();
+  ctx.sandbox.__LARK_INLINE_EMOJI__.open();
+  const panel = doc.body.children[0].children[1];
+  const img = findNode(panel, (n) => n.tagName === 'IMG');
+  assert.equal(img.src, 'native-resource://sdk/image?key=v3_0000_broken');
+  // 1st error switches to CDN fallback
+  img.onerror();
+  assert.equal(img.src, 'https://s3-imfile.feishucdn.com/static-resource/v1/v3_0000_broken');
+  // 2nd error replaces broken <img> with .lie-fallback text span
+  img.onerror();
+  assert.equal(findNode(panel, (n) => n.tagName === 'IMG'), undefined);
+  const fb = findNode(panel, (n) => n.className === 'lie-fallback');
+  assert.equal(fb.textContent, 'WidePill');
 });

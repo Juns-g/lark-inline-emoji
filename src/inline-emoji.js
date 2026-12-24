@@ -137,7 +137,7 @@
         var isReactionFile = REACTION_FILENAME.test(item.imageKey);
         var base = catalog
           ? (isReactionFile ? catalog.reactionCdnBase : catalog.cdnBase)
-          : (isReactionFile ? REACTION_BASE : (/^v[23]_/i.test(item.imageKey) ? CDN_BASE : ''));
+          : (isReactionFile ? REACTION_BASE : (/^(?:v[23]_|img_)/i.test(item.imageKey) ? CDN_BASE : ''));
         if (base) {
           var cdn = base + encodeURIComponent(item.imageKey);
           if (!primary) primary = cdn;
@@ -334,6 +334,26 @@
 
     var IMPORT_ATTRS = ['data-lark-emoji-key', 'data-emotion-key', 'data-emoji-key', 'data-emoji', 'data-emotion'];
 
+    function extractImageKeyFromSrc(src) {
+      var s = String(src || '').trim();
+      if (!s) return '';
+      var m = s.match(/[?&]key=([^&#]+)/);
+      if (m) {
+        var decoded = '';
+        try { decoded = decodeURIComponent(m[1]); } catch (e) { decoded = m[1]; }
+        decoded = decoded.replace(/_MIDDLE_WEBP|_MIDDLE$/i, '');
+        if (SAFE_IMAGE_KEY.test(decoded)) return decoded;
+      }
+      var m2 = s.match(/(?:^|\/)((?:v[23]|img)_[A-Za-z0-9_-]{4,})(?=[?#./]|$)/i);
+      if (m2) {
+        var k2 = m2[1].replace(/_MIDDLE_WEBP|_MIDDLE$/i, '');
+        if (SAFE_IMAGE_KEY.test(k2)) return k2;
+      }
+      var m3 = s.match(/(?:^|\/)(emoji_[\w.-]+\.png)(?=[?#]|$)/i);
+      if (m3 && SAFE_IMAGE_KEY.test(m3[1])) return m3[1];
+      return '';
+    }
+
     function importHtml(html) {
       var template = document.createElement('template');
       // Template contents are inert; never attach clipboard nodes to the page.
@@ -344,11 +364,11 @@
           var key = IMPORT_ATTRS.map(function (a) { return (el.getAttribute(a) || '').trim(); }).find(function (v) {
             return INLINE_KEY.test(v) && !IMAGE_ASSET_KEY.test(v);
           });
-          var img = el.tagName === 'IMG' ? el : el.querySelector('img');
+          var img = el.tagName === 'IMG'
+            ? el
+            : (el.querySelector('img') || (el.parentElement && el.parentElement.querySelector('img')));
           var src = (img && img.getAttribute('src')) || '';
-          var match = src.match(/[?&]key=([^&#]+)/) || src.match(/(?:^|\/)(emoji_[\w.-]+\.png)(?=[?#]|$)/i);
-          var imageKey = '';
-          if (match) { try { imageKey = decodeURIComponent(match[1]); } catch (e) {} }
+          var imageKey = extractImageKeyFromSrc(src);
           var label = el.getAttribute('title') || el.getAttribute('aria-label') || el.getAttribute('alt') ||
           (img && (img.getAttribute('title') || img.getAttribute('aria-label') || img.getAttribute('alt'))) || el.textContent;
           return { key: key, label: label, imageKey: imageKey };
@@ -504,6 +524,8 @@
     var REGISTRY_CACHE_TTL_MS = 10 * 60 * 1000;
     var probeCache = Object.create(null);
     var probePending = new Set();
+    var backfillAttempted = new Set();
+    var backfillPending = new Set();
     var configuredMarkets = [];
     var subscriptions = [];
     var registries = new Map();
@@ -707,6 +729,96 @@
     function isPackPermitted(pack) {
       if (!pack || pack.scope !== 'tenant' || !Array.isArray(pack.probeKeys) || !pack.probeKeys.length) return true;
       return pack.probeKeys.some(function (k) { return probeCache[k] === true; });
+    }
+
+    function findImageKeyInCatalogs(key) {
+      for (var i = 0; i < state.catalogs.length; i++) {
+        var cat = state.catalogs[i];
+        if (!cat || cat.kind !== 'inline' || !Array.isArray(cat.items)) continue;
+        for (var j = 0; j < cat.items.length; j++) {
+          if (cat.items[j].key === key && cat.items[j].imageKey) return cat.items[j].imageKey;
+        }
+      }
+      return '';
+    }
+
+    function backfillFavoritesMetadata(onlyKeys) {
+      var filterSet = Array.isArray(onlyKeys) ? new Set(onlyKeys) : null;
+      var syncChanged = false;
+      var needSdk = [];
+      for (var i = 0; i < state.favorites.length; i++) {
+        var fav = state.favorites[i];
+        if (!fav || !fav.key) continue;
+        if (filterSet && !filterSet.has(fav.key)) continue;
+        if (fav.imageKey || fav.imageUrl) continue;
+        var localKey = findImageKeyInCatalogs(fav.key);
+        if (localKey && SAFE_IMAGE_KEY.test(localKey)) {
+          fav.imageKey = localKey;
+          syncChanged = true;
+          continue;
+        }
+        if (!backfillAttempted.has(fav.key) && !backfillPending.has(fav.key) && needSdk.indexOf(fav.key) === -1) {
+          needSdk.push(fav.key);
+        }
+      }
+      if (syncChanged) {
+        saveFavoritesToStorage();
+        syncDebugHandle();
+        if (state.open && state.view === 'favorites') renderPanel();
+      }
+      if (!needSdk.length) return Promise.resolve();
+      var callSdk = getSdkCall();
+      if (!callSdk) return Promise.resolve();
+      needSdk.forEach(function (k) { backfillPending.add(k); });
+      return Promise.resolve().then(function () {
+        return callSdk(EMOJI_PROBE_CMD, { triggerKeys: needSdk }, { parentContextId: '', collectTrace: false });
+      }).then(function (res) {
+        var payload = (res && res.data && typeof res.data === 'object') ? res.data : res;
+        var emojisMap = (payload && (payload.emojis || payload.emojiResources)) || {};
+        var byEntryKey = Object.create(null);
+        var byLowerKey = Object.create(null);
+        Object.keys(emojisMap).forEach(function (ek) {
+          var val = emojisMap[ek];
+          if (val && typeof val === 'object') {
+            byLowerKey[ek.toLowerCase()] = val;
+            if (val.key) {
+              byEntryKey[val.key] = val;
+              byLowerKey[String(val.key).toLowerCase()] = val;
+            }
+          }
+        });
+        var changed = false;
+        needSdk.forEach(function (k) {
+          backfillAttempted.add(k);
+          var entry = Object.prototype.hasOwnProperty.call(emojisMap, k)
+            ? emojisMap[k]
+            : (byEntryKey[k] || byLowerKey[k.toLowerCase()]);
+          if (!entry || typeof entry !== 'object' || entry.isDeleted) return;
+          var imgKey = String(entry.imageKey || entry.image_key || '').trim();
+          var label = cleanLabel(entry.text || entry.i18nText || '');
+          for (var f = 0; f < state.favorites.length; f++) {
+            var item = state.favorites[f];
+            if (item.key !== k) continue;
+            if (!item.imageKey && imgKey && SAFE_IMAGE_KEY.test(imgKey)) {
+              item.imageKey = imgKey;
+              changed = true;
+            }
+            if ((!item.label || item.label === item.key) && label) {
+              item.label = label;
+              changed = true;
+            }
+          }
+        });
+        if (changed) {
+          saveFavoritesToStorage();
+          syncDebugHandle();
+          if (state.open && state.view === 'favorites') renderPanel();
+        }
+      }).catch(function () {
+        // Transient SDK error: keep keys eligible for retry on next panel open
+      }).finally(function () {
+        needSdk.forEach(function (k) { backfillPending.delete(k); });
+      });
     }
 
     function refreshMarkets(force) {
@@ -940,10 +1052,10 @@
       '  justify-content:center;gap:4px;min-width:0;transition:background-color .15s,transform .12s;',
       '}',
       '#' + PORTAL_ID + ' .lie-pick:hover{background:var(--lie-hover);}',
-      '#' + PORTAL_ID + ' .lie-pick:hover .lie-media img{transform:scale(1.12);}',
+      '#' + PORTAL_ID + ' .lie-pick:hover .lie-media img{transform:scale(1.08);}',
       '#' + PORTAL_ID + ' .lie-pick:active{transform:scale(.95);}',
-      '#' + PORTAL_ID + ' .lie-media{width:34px;height:34px;display:flex;align-items:center;justify-content:center;}',
-      '#' + PORTAL_ID + ' .lie-media img{width:34px;height:34px;object-fit:contain;transition:transform .18s;pointer-events:none;}',
+      '#' + PORTAL_ID + ' .lie-media{width:100%;height:34px;padding:0 2px;display:flex;align-items:center;justify-content:center;}',
+      '#' + PORTAL_ID + ' .lie-media img{height:34px;width:auto;max-width:100%;object-fit:contain;transition:transform .18s;pointer-events:none;}',
       '#' + PORTAL_ID + ' .lie-fallback{font-size:12px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
       '#' + PORTAL_ID + ' .lie-label{font-size:11px;line-height:14px;color:var(--lie-muted);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
       '#' + PORTAL_ID + ' .lie-remove{',
@@ -967,8 +1079,8 @@
       '}',
       '#' + PORTAL_ID + ' .lie-sticker:hover{background:var(--lie-hover);}',
       '#' + PORTAL_ID + ' .lie-sticker:hover img{transform:scale(1.08);}',
-      '#' + PORTAL_ID + ' .lie-sticker-media{width:50px;height:50px;display:flex;align-items:center;justify-content:center;}',
-      '#' + PORTAL_ID + ' .lie-sticker-media img{width:50px;height:50px;object-fit:contain;transition:transform .18s;pointer-events:none;}',
+      '#' + PORTAL_ID + ' .lie-sticker-media{width:100%;height:50px;padding:0 2px;display:flex;align-items:center;justify-content:center;}',
+      '#' + PORTAL_ID + ' .lie-sticker-media img{height:50px;width:auto;max-width:100%;object-fit:contain;transition:transform .18s;pointer-events:none;}',
       '#' + PORTAL_ID + ' .lie-more-wrap{display:flex;justify-content:center;padding:10px 0 2px;}',
       '#' + PORTAL_ID + ' .lie-more{',
       '  height:28px;padding:0 14px;border:0;border-radius:6px;background:var(--lie-hover);',
@@ -1310,9 +1422,11 @@
       quickSaveEl.addEventListener('click', function (e) {
         e.stopPropagation();
         if (quickSaveTarget) {
+          var savedKey = quickSaveTarget.key;
           var res = mergeFavorites(state.favorites, [quickSaveTarget]);
           state.favorites = res.items;
           saveFavoritesToStorage();
+          backfillFavoritesMetadata([savedKey]);
           showToast(res.added ? '已收藏「' + quickSaveTarget.label + '」' : '该表情已在收藏中');
           if (state.open) renderPanel();
         }
@@ -1334,6 +1448,7 @@
 
     function showQuickSave(item, x, y) {
       ensurePortal();
+      bringPortalToFront(false);
       syncTheme();
       quickSaveTarget = item;
       var left = Math.min(window.innerWidth - 132, Math.max(8, x + 8));
@@ -1363,33 +1478,54 @@
       return null;
     }
 
+    function bringPortalToFront(force) {
+      if (!portalEl || !document.body || portalEl.parentNode !== document.body) return;
+      if (!portalEl.nextSibling) return;
+      if (!force && document.activeElement && portalEl.contains(document.activeElement)) return;
+      document.body.appendChild(portalEl);
+    }
+
+    function computeOverlayRect(nativeRect, editorRect, viewport) {
+      var vw = Math.max(320, Math.round((viewport && viewport.width) || 0));
+      var vh = Math.max(320, Math.round((viewport && viewport.height) || 0));
+      var margin = 8;
+      var maxW = Math.max(240, vw - margin * 2);
+      var maxH = Math.max(240, vh - margin * 2);
+      var w, h, left, top;
+      if (nativeRect && nativeRect.width > 0 && nativeRect.height > 0) {
+        w = Math.min(maxW, Math.round(Math.max(360, nativeRect.width)));
+        h = Math.min(maxH, Math.round(Math.max(360, nativeRect.height)));
+        left = Math.round(nativeRect.left);
+        top = Math.round(nativeRect.top);
+      } else {
+        w = Math.min(maxW, 420);
+        h = Math.min(maxH, 420);
+        left = Math.round((vw - w) / 2);
+        top = Math.round(vh - h - 110);
+        if (editorRect && editorRect.width > 0 && editorRect.top > 100) {
+          left = Math.round(editorRect.left);
+          top = Math.round(editorRect.top - h - 12);
+        }
+      }
+      left = Math.min(Math.max(margin, vw - w - margin), Math.max(margin, left));
+      top = Math.min(Math.max(margin, vh - h - margin), Math.max(margin, top));
+      return { left: left, top: top, width: w, height: h };
+    }
+
     function positionOverlay() {
       if (!panelEl) return;
       var nativePanel = findNativeEmojiPanel();
-      if (nativePanel) {
-        var r = nativePanel.getBoundingClientRect();
-        panelEl.style.left = Math.round(r.left) + 'px';
-        panelEl.style.top = Math.round(r.top) + 'px';
-        panelEl.style.width = Math.round(Math.max(360, r.width)) + 'px';
-        panelEl.style.height = Math.round(Math.max(360, r.height)) + 'px';
-        return;
-      }
-      var w = 420;
-      var h = 420;
-      var left = Math.max(12, Math.round((window.innerWidth - w) / 2));
-      var top = Math.max(24, Math.round(window.innerHeight - h - 110));
-      var editorRoot = document.querySelector('.lark__editor--chat .editor-kit-container');
-      if (editorRoot) {
-        var er = editorRoot.getBoundingClientRect();
-        if (er.width > 0 && er.top > 100) {
-          left = Math.min(window.innerWidth - w - 12, Math.max(12, Math.round(er.left)));
-          top = Math.max(16, Math.round(er.top - h - 12));
-        }
-      }
-      panelEl.style.left = left + 'px';
-      panelEl.style.top = top + 'px';
-      panelEl.style.width = w + 'px';
-      panelEl.style.height = h + 'px';
+      var nativeRect = nativePanel ? nativePanel.getBoundingClientRect() : null;
+      var editorRoot = nativeRect ? null : document.querySelector('.lark__editor--chat .editor-kit-container');
+      var editorRect = editorRoot ? editorRoot.getBoundingClientRect() : null;
+      var rect = computeOverlayRect(nativeRect, editorRect, {
+        width: window.innerWidth || 1280,
+        height: window.innerHeight || 800,
+      });
+      panelEl.style.left = rect.left + 'px';
+      panelEl.style.top = rect.top + 'px';
+      panelEl.style.width = rect.width + 'px';
+      panelEl.style.height = rect.height + 'px';
     }
 
     function positionFab(nativePanel) {
@@ -1398,14 +1534,20 @@
         fabEl.classList.remove('lie-show');
         return;
       }
+      bringPortalToFront(false);
       var r = nativePanel.getBoundingClientRect();
-      fabEl.style.left = Math.max(8, Math.round(r.right - 96)) + 'px';
-      fabEl.style.top = Math.max(8, Math.round(r.bottom - 76)) + 'px';
+      var vw = window.innerWidth || 1280;
+      var vh = window.innerHeight || 800;
+      var left = Math.min(Math.max(8, vw - 104), Math.max(8, Math.round(r.right - 96)));
+      var top = Math.min(Math.max(8, vh - 36), Math.max(8, Math.round(r.bottom - 76)));
+      fabEl.style.left = left + 'px';
+      fabEl.style.top = top + 'px';
       fabEl.classList.add('lie-show');
     }
 
     function openOverlay(preferredView) {
       ensurePortal();
+      bringPortalToFront(true);
       var nativePanel = findNativeEmojiPanel();
       if (nativePanel) {
         state.lastPanel = nativePanel;
@@ -1423,6 +1565,7 @@
       if (fabEl) fabEl.classList.remove('lie-show');
       panelEl.classList.add('lie-open');
       if (state.view === 'market') refreshMarkets(false);
+      backfillFavoritesMetadata();
       renderPanel();
     }
 
@@ -1452,25 +1595,32 @@
     }
 
     function createImgNode(item, catalog, fallbackText) {
-      var urls = resolveImageUrls(item, catalog);
-      if (!urls.primary) {
+      function makeFallback() {
         var fb = document.createElement('span');
         fb.className = 'lie-fallback';
         fb.textContent = fallbackText;
         return fb;
       }
+      var urls = resolveImageUrls(item, catalog);
+      if (!urls.primary) return makeFallback();
       var img = document.createElement('img');
       img.alt = fallbackText;
       img.loading = 'lazy';
       img.decoding = 'async';
       if (catalog && catalog._marketMedia) img.referrerPolicy = 'no-referrer';
       img.src = urls.primary;
-      if (urls.fallback && urls.fallback !== urls.primary) {
-        img.onerror = function () {
-          img.onerror = null;
+      var triedFallback = !urls.fallback || urls.fallback === urls.primary;
+      img.onerror = function () {
+        if (!triedFallback) {
+          triedFallback = true;
           img.src = urls.fallback;
-        };
-      }
+          return;
+        }
+        img.onerror = null;
+        if (img.parentNode && typeof img.parentNode.replaceChild === 'function') {
+          img.parentNode.replaceChild(makeFallback(), img);
+        }
+      };
       return img;
     }
 
@@ -1693,6 +1843,7 @@
           var merged = mergeFavorites(state.favorites, parsed.inlineItems);
           state.favorites = merged.items;
           saveFavoritesToStorage();
+          backfillFavoritesMetadata(parsed.inlineItems.map(function (it) { return it.key; }));
           showToast(merged.added ? '已收藏 ' + merged.added + ' 个表情' : '这些表情已在收藏中');
           clearImport();
           renderPanel();
@@ -2264,7 +2415,7 @@
         var total = 0;
         for (var i = 0; i < state.catalogs.length; i++) total += state.catalogs[i].items.length;
         var api = window.__LARK_INLINE_EMOJI__ || {};
-        api.version = '0.3.1';
+        api.version = '0.3.2';
         api.state = state;
         api.favoritesCount = state.favorites.length;
         api.catalogsCount = state.catalogs.length;
@@ -2314,6 +2465,7 @@
         }
       }
       syncDebugHandle();
+      backfillFavoritesMetadata();
       if (state.open) renderPanel();
     }
 
@@ -2341,6 +2493,7 @@
         if (state.open && state.view !== 'favorites') renderPanel();
       });
       syncDebugHandle();
+      backfillFavoritesMetadata();
       var b64 = window.__LARK_INLINE_EMOJI_DATA_GZ__;
       if (b64) {
         decodeGzipBase64(b64)
@@ -2408,28 +2561,65 @@
     }
 
     // ---------- Global listeners (panel tracker, hotkey, message quick-save) ----------
+    function extractMetaFromFiber(el) {
+      var out = { key: '', imageKey: '', label: '' };
+      var node = fiberOf(el);
+      var depth = 0;
+      while (node && depth < 12) {
+        var sn = node.stateNode;
+        if (sn && typeof sn === 'object' && !sn.nodeType && sn.state) {
+          var sk = String(sn.state.imageKey || '').trim();
+          if (!out.imageKey && sk && SAFE_IMAGE_KEY.test(sk) && IMAGE_ASSET_KEY.test(sk)) out.imageKey = sk;
+        }
+        var mp = node.memoizedProps;
+        if (mp && typeof mp === 'object') {
+          var mk = String(mp.emojiKey || mp.code || '').trim();
+          if (!out.key && mk && INLINE_KEY.test(mk) && !IMAGE_ASSET_KEY.test(mk)) out.key = mk;
+          var mik = String((mp.emoji && mp.emoji.imageKey) || mp.imageKey || '').trim();
+          if (!out.imageKey && mik && SAFE_IMAGE_KEY.test(mik) && IMAGE_ASSET_KEY.test(mik)) out.imageKey = mik;
+          var ml = cleanLabel((mp.emoji && mp.emoji.text) || mp.text || mp.alt || '');
+          if (!out.label && ml) out.label = ml;
+        }
+        if (out.key && out.imageKey) break;
+        node = node.return;
+        depth++;
+      }
+      return out;
+    }
+
     function extractEmojiFromElement(target) {
       if (!target || !target.closest) return null;
-      var el = target.closest('[data-lark-emoji-key]');
-      if (!el) return null;
-      var key = String(el.getAttribute('data-lark-emoji-key') || '').trim();
-      if (!key || IMAGE_ASSET_KEY.test(key)) return null;
-      var img = el.tagName === 'IMG' ? el : el.querySelector('img');
-      var label = cleanLabel(
-        el.getAttribute('title') ||
-          el.getAttribute('aria-label') ||
-          (img && (img.getAttribute('alt') || img.getAttribute('title'))) ||
-          el.textContent ||
-          key
-      );
-      var imageKey = '';
-      var src = (img && img.getAttribute('src')) || '';
-      var m = src.match(/[?&]key=([^&]+)/);
-      if (m) {
-        try {
-          imageKey = decodeURIComponent(m[1]);
-        } catch (e) {}
+      var copyEl = target.closest('[data-lark-emoji-key]');
+      var wrapper = target.closest('.larkw-emoji__wrapper');
+      if (!copyEl && wrapper && typeof wrapper.querySelector === 'function') {
+        copyEl = wrapper.querySelector('[data-lark-emoji-key]');
       }
+      if (!copyEl && !wrapper) return null;
+      var fiberMeta = extractMetaFromFiber(wrapper || copyEl || target);
+      var key = String(
+        (copyEl && copyEl.getAttribute('data-lark-emoji-key')) ||
+        (wrapper && wrapper.id && INLINE_KEY.test(wrapper.id) && !IMAGE_ASSET_KEY.test(wrapper.id) ? wrapper.id : '') ||
+        fiberMeta.key ||
+        ''
+      ).trim();
+      if (!key || IMAGE_ASSET_KEY.test(key)) return null;
+      var img = target.tagName === 'IMG'
+        ? target
+        : (wrapper && typeof wrapper.querySelector === 'function' && wrapper.querySelector('img')) ||
+          (copyEl && typeof copyEl.querySelector === 'function' && copyEl.querySelector('img')) ||
+          (copyEl && copyEl.parentElement && typeof copyEl.parentElement.querySelector === 'function' && copyEl.parentElement.querySelector('img')) ||
+          null;
+      var label = cleanLabel(
+        (copyEl && (copyEl.getAttribute('title') || copyEl.getAttribute('aria-label') || copyEl.textContent)) ||
+        (img && (img.getAttribute('alt') || img.getAttribute('title'))) ||
+        (wrapper && wrapper.getAttribute('title')) ||
+        fiberMeta.label ||
+        key
+      );
+      var imageKey = extractImageKeyFromSrc((img && (img.getAttribute('src') || img.currentSrc)) || '') ||
+        fiberMeta.imageKey ||
+        findImageKeyInCatalogs(key) ||
+        '';
       return { key: key, label: label || key, imageKey: imageKey };
     }
 
@@ -2503,8 +2693,12 @@
           state.lastPanel = nativePanel;
           ensurePortal();
           syncTheme();
-          if (state.open) positionOverlay();
-          else positionFab(nativePanel);
+          if (state.open) {
+            bringPortalToFront(false);
+            positionOverlay();
+          } else {
+            positionFab(nativePanel);
+          }
         } else {
           if (fabEl) fabEl.classList.remove('lie-show');
         }
@@ -2522,7 +2716,7 @@
       bootData();
       var ctrl = attachListeners();
       window.__LARK_INLINE_EMOJI__ = {
-        version: '0.3.1',
+        version: '0.3.2',
         state: state,
         open: openOverlay,
         close: closeOverlay,
@@ -2555,6 +2749,9 @@
         resolveImageUrls: resolveImageUrls,
         expandCatalog: expandCatalog,
         filterCatalogItems: filterCatalogItems,
+        extractImageKeyFromSrc: extractImageKeyFromSrc,
+        extractEmojiFromElement: extractEmojiFromElement,
+        computeOverlayRect: computeOverlayRect,
       });
       return;
     }
